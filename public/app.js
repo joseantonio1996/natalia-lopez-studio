@@ -42,6 +42,10 @@ var DEFAULT_EXTRAS = [
   {id:'ex-retirada-otro', name:'Retirada de esmalte de otro centro', group:'Extras', price:8, duration:15}
 ];
 var DEFAULT_AVAIL = {open:'10:00', close:'20:00', slot:45, days:[1,2,3,4,5,6]};
+var DEFAULT_BOOKING_POLICY = {
+  minNoticeHours:24,
+  text:'Puedes reprogramar o cancelar tu cita desde «Mis citas» con al menos 24 horas de antelación. Si necesitas un cambio con menos tiempo, contacta con el estudio y lo revisamos contigo.'
+};
 /* Carrusel de trabajos realizados. Sin fotos reales cargadas todavía, se
    siembra con paneles abstractos de muestra en la paleta de la marca:
    nunca se presentan como trabajos reales y se sustituyen por fotos
@@ -126,8 +130,28 @@ function normalizeServices(list){
   return list.map(function(s){
     if(!s||typeof s!=='object') return s;
     if(typeof s.image!=='string') s.image='';
+    s.tag=typeof s.tag==='string'?s.tag.trim().slice(0,48):'';
     return s;
   }).filter(Boolean);
+}
+function normalizeBookingPolicy(v){
+  var out=JSON.parse(JSON.stringify(DEFAULT_BOOKING_POLICY));
+  if(v&&typeof v==='object'){
+    var h=Math.round(+v.minNoticeHours);
+    if(isFinite(h)) out.minNoticeHours=Math.min(720,Math.max(0,h));
+    if(typeof v.text==='string'&&v.text.trim()) out.text=v.text.trim().slice(0,1000);
+  }
+  return out;
+}
+function normalizeHolds(list){
+  if(!Array.isArray(list)) return [];
+  var now=Date.now();
+  return list.filter(function(h){
+    return h&&h.date&&h.time&&(!h.expiresAt||tsOf(h.expiresAt)>now);
+  }).map(function(h){
+    return {id:String(h.id||''),date:h.date,time:h.time,duration:+h.duration||45,
+      status:'confirmada',busy:true,hold:true,expiresAt:tsOf(h.expiresAt)};
+  });
 }
 function normalizeClosures(list){
   if(!Array.isArray(list)) return [];
@@ -226,6 +250,12 @@ var state = {
   extras: store.get('extras', null) || JSON.parse(JSON.stringify(DEFAULT_EXTRAS)),
   avail: store.get('avail', null) || JSON.parse(JSON.stringify(DEFAULT_AVAIL)),
   closures: normalizeClosures(store.get('closures', [])),
+  bookingPolicy: normalizeBookingPolicy(store.get('bookingPolicy', null)),
+  holds: [],
+  reminderEmailConfigured:false,
+  syncVersion:null,
+  lastSyncAt:null,
+  syncConflict:'',
   gallery: normalizeGallery(store.get('gallery', null)),
   gallerySettings: normalizeGallerySettings(store.get('gallerySettings', null)),
   galleryIndex:0,
@@ -274,15 +304,17 @@ var state = {
   imageError:null,
   newSvcImage:'',
   newSvcImageError:'',
-  newSvcDraft:{name:'',cat:'Manicura',price:'',dur:'',desc:'',url:''}
+  newSvcDraft:{name:'',cat:'Manicura',price:'',dur:'',desc:'',tag:'',url:''}
 };
 function saveAll(){
   if(isReal()){ scheduleSync(); return true; }
+  state.lastSyncAt=Date.now();
   var ok=true;
   ok=store.set('services', state.services)&&ok;
   ok=store.set('extras', state.extras)&&ok;
   ok=store.set('avail', state.avail)&&ok;
   ok=store.set('closures', state.closures)&&ok;
+  ok=store.set('bookingPolicy', state.bookingPolicy)&&ok;
   ok=store.set('gallery', state.gallery)&&ok;
   ok=store.set('gallerySettings', state.gallerySettings)&&ok;
   ok=store.set('bookings', state.bookings)&&ok;
@@ -304,6 +336,7 @@ function apiFetch(path,opts){
     init.headers['Content-Type']='application/json';
     init.body=JSON.stringify(opts.body);
   }
+  if(opts.keepalive) init.keepalive=true;
   var timer=null;
   if(window.AbortController){
     var ctrl=new AbortController();
@@ -346,6 +379,12 @@ function applyBootstrap(data){
   state.avail=(data.avail&&typeof data.avail==='object'&&Array.isArray(data.avail.days))
     ?data.avail:JSON.parse(JSON.stringify(DEFAULT_AVAIL));
   state.closures=normalizeClosures(data.closures||[]);
+  state.bookingPolicy=normalizeBookingPolicy(data.bookingPolicy||null);
+  state.holds=normalizeHolds(data.holds||[]);
+  state.reminderEmailConfigured=data.reminderEmailConfigured===true;
+  if(typeof data.syncVersion==='number') state.syncVersion=data.syncVersion;
+  state.lastSyncAt=tsOf(data.syncUpdatedAt)||state.lastSyncAt||Date.now();
+  state.syncConflict='';
   state.gallery=normalizeGallery(Array.isArray(data.gallery)?data.gallery:null);
   state.gallerySettings=normalizeGallerySettings(data.gallerySettings||null);
   state.bookings=normalizeBookings(data.bookings||[]);
@@ -388,14 +427,14 @@ function renderAfterServerSync(){
    envíos a la vez. Si llegan cambios mientras uno viaja, al volver NO
    se aplica su bootstrap (pisaría las ediciones nuevas): se reenvía el
    estado actual. 409/403: aviso con el mensaje del servidor y recarga. */
-var syncTimer=null, syncInFlight=false, syncDirty=false, syncGen=0;
+var syncTimer=null, syncInFlight=false, syncDirty=false, syncGen=0, syncPromise=null;
 function scheduleSync(){
   if(!isReal()) return;
   syncGen++;
   syncDirty=true;
   if(syncInFlight) return;
   clearTimeout(syncTimer);
-  syncTimer=setTimeout(runSync,250);
+  syncTimer=setTimeout(function(){ runSync(); },250);
 }
 function syncUserPayload(u){
   var c=cloneJson(u);
@@ -407,50 +446,85 @@ function syncUserPayload(u){
 function buildSyncPayload(){
   var user=currentUser();
   if(!user) return null; /* anónima: nada que sincronizar */
+  var base={baseSyncVersion:state.syncVersion};
+  if(bk&&bk.holdToken&&user.role!=='admin') base.holdToken=bk.holdToken;
   if(user.role==='admin'){
-    return {
+    return Object.assign(base,{
       services:cloneJson(state.services),
       extras:cloneJson(state.extras),
       avail:cloneJson(state.avail),
       closures:cloneJson(state.closures),
       gallery:cloneJson(state.gallery),
       gallerySettings:cloneJson(state.gallerySettings),
+      bookingPolicy:cloneJson(state.bookingPolicy),
       bookings:cloneJson(state.bookings),
       notifications:cloneJson(state.notifications),
       users:state.users.map(syncUserPayload)
-    };
+    });
   }
-  return {
+  return Object.assign(base,{
     bookings:cloneJson(state.bookings.filter(function(b){ return !b.busy; })),
     notifications:cloneJson(state.notifications),
     users:[syncUserPayload(user)]
-  };
+  });
+}
+function noteSyncMeta(data){
+  if(!data||typeof data!=='object') return;
+  if(typeof data.syncVersion==='number') state.syncVersion=data.syncVersion;
+  if(data.syncUpdatedAt) state.lastSyncAt=tsOf(data.syncUpdatedAt)||Date.now();
+  if(typeof data.reminderEmailConfigured==='boolean')
+    state.reminderEmailConfigured=data.reminderEmailConfigured;
+  if(data.bookingPolicy) state.bookingPolicy=normalizeBookingPolicy(data.bookingPolicy);
+  if(Array.isArray(data.holds)) state.holds=normalizeHolds(data.holds);
 }
 function runSync(){
-  if(syncInFlight||!isReal()) return;
+  if(!isReal()) return Promise.resolve({ok:true,status:200,data:null});
+  if(syncInFlight&&syncPromise) return syncPromise;
   var payload=buildSyncPayload();
-  if(!payload){ syncDirty=false; return; }
+  if(!payload){ syncDirty=false; return Promise.resolve({ok:true,status:200,data:null}); }
   syncInFlight=true;
   syncDirty=false;
   var genAtSend=syncGen;
-  apiFetch('api/sync',{method:'POST',body:payload}).then(function(r){
-    syncInFlight=false;
+  syncPromise=apiFetch('api/sync',{method:'POST',body:payload}).then(function(r){
+    syncInFlight=false; syncPromise=null;
+    if(r.ok){
+      noteSyncMeta(r.data);
+      state.lastSyncAt=Date.now();
+      state.syncConflict='';
+      if(syncDirty||syncGen!==genAtSend){ scheduleSync(); return r; }
+      var data=bootstrapData(r.data);
+      if(data){ applyBootstrap(data); renderAfterServerSync(); }
+      return r;
+    }
+    if(r.data&&r.data.code==='sync-conflict'){
+      /* No recargamos encima de las ediciones: la administradora decide
+         cuándo recargar y revisar. Nada se ha sobrescrito. */
+      state.syncConflict=apiMessage(r,'Otra sesión ha guardado cambios. Recarga los datos y revisa antes de volver a guardar.');
+      toast(state.syncConflict);
+      if(state.view==='admin'&&!document.querySelector('#modalRoot .modal')) renderKeepScroll();
+      return r;
+    }
     if(r.status===409||r.status===403){
       toast(apiMessage(r,'El servidor ha rechazado el cambio. Recargamos los datos actuales.'));
       reloadBootstrap(true);
-      return;
-    }
-    if(r.ok){
-      if(syncDirty||syncGen!==genAtSend){ scheduleSync(); return; }
-      var data=bootstrapData(r.data);
-      if(data){ applyBootstrap(data); renderAfterServerSync(); }
-      return;
+      return r;
     }
     toast(apiMessage(r,'No se pudo guardar en el servidor. Revisa tu conexión e inténtalo de nuevo.'));
+    return r;
   }).catch(function(){
-    syncInFlight=false;
+    syncInFlight=false; syncPromise=null;
     toast('Sin conexión con el servidor: el cambio no se ha guardado todavía.');
+    return {ok:false,status:0,data:null};
   });
+  return syncPromise;
+}
+function syncNow(){
+  clearTimeout(syncTimer);
+  if(syncInFlight&&syncPromise){
+    return syncPromise.then(function(){ return syncNow(); });
+  }
+  syncDirty=true;
+  return runSync();
 }
 
 /* ---------- Utilidades ---------- */
@@ -735,10 +809,7 @@ function renderInstallSection(){
     +'<li><span class="bic">'+installSvg('calendar',21)+'</span><span><strong>Mis citas siempre a mano</strong>'
     +'<span>Consulta, reprograma o cancela tus citas, y avisa al estudio si vas a llegar tarde.</span></span></li>'
     +'<li><span class="bic">'+installSvg('bell',21)+'</span><span><strong>Recordatorios con tu permiso</strong>'
-    +'<span>'+(isReal()
-      ? 'Si los activas en Mi cuenta, te avisaremos por correo de tus citas para que no se te pasen.'
-      : 'Si los activas en Mi cuenta, en esta demo te avisaremos dentro de la app cuando la tengas abierta.')
-    +'</span></span></li>'
+    +'<span>Si los activas en Mi cuenta, '+esc(reminderChannelNote(''))+'</span></span></li>'
     +'</ul>'
     +installSectionActionsHtml()
     +'</div>'
@@ -1599,6 +1670,45 @@ function normalizePrefs(p,consent){
 function remindersAllowed(user){
   return !user||normalizePrefs(user.prefs,user.consent).recordatorios;
 }
+/* Canal real de recordatorios: solo se nombra el correo cuando el
+   servidor confirma que el envío está configurado. La frecuencia
+   interna nunca se muestra a la clienta. */
+function reminderChannelNote(email){
+  if(!isReal())
+    return 'En esta demo te avisaremos dentro de la app si la tienes abierta; no se envía ningún correo real.';
+  if(state.reminderEmailConfigured)
+    return 'Te los enviaremos por correo electrónico'+(email?' a '+email:'')+'. Solo avisos de tus citas, nunca publicidad.';
+  return 'Has dado permiso para recibirlos, pero el estudio aún no tiene activo el envío por correo electrónico: por ahora no podemos enviarte avisos fuera de la web. Cuando se active, los recibirás en tu correo registrado.';
+}
+function reminderConsentLabel(){
+  return (isReal()&&state.reminderEmailConfigured)
+    ? 'Quiero recibir recordatorios de mis citas por correo electrónico. Sin publicidad.'
+    : 'Quiero recibir recordatorios de mis citas. Sin publicidad.';
+}
+/* Política de cambios configurable por administración */
+function bookingPolicy(){
+  return normalizeBookingPolicy(state.bookingPolicy);
+}
+function policyText(){
+  var pol=bookingPolicy();
+  return pol.text||DEFAULT_BOOKING_POLICY.text;
+}
+function policyNoticeHtml(extraCls){
+  return '<div class="policy-note'+(extraCls?' '+extraCls:'')+'" role="note"><strong>Política de cambios.</strong> '
+    +esc(policyText())+'</div>';
+}
+function canChangeBooking(b){
+  if(!b||b.status!=='confirmada') return false;
+  var start=apptDateTime(b).getTime();
+  if(start<=Date.now()) return false;
+  return start-Date.now()>=bookingPolicy().minNoticeHours*3600000;
+}
+function policyBlockedText(b){
+  var h=bookingPolicy().minNoticeHours;
+  return 'Esta cita ya está dentro del plazo de cambios del estudio'
+    +(h?' ('+h+' h de antelación)':'')
+    +'. Para reprogramarla o cancelarla, contacta con el estudio y lo revisamos contigo.';
+}
 function normalizeUsers(list){
   if(!Array.isArray(list)) return [];
   return list.filter(function(u){ return u&&u.id&&validEmail(u.email); }).map(function(u){
@@ -2250,7 +2360,9 @@ function availableSlots(iso, durationMin, excludeId){
   var earliest = isToday ? (now.getHours()*60+now.getMinutes()+45) : 0;
   var busy=state.bookings.filter(function(b){
     return b.status!=='cancelada' && b.date===iso && b.id!==excludeId;
-  }).map(function(b){ var s=toMin(b.time); return [s, s+bookingDuration(b)]; });
+  }).concat(normalizeHolds(state.holds).filter(function(h){
+    return h.date===iso&&h.id!==excludeId;
+  })).map(function(b){ var s=toMin(b.time); return [s, s+bookingDuration(b)]; });
   var out=[];
   for(var cur=open; cur+durationMin<=close; cur+=slot){
     if(cur<earliest) continue;
@@ -2355,7 +2467,9 @@ function serviceCard(s,i){
     +'<div class="svc-art">'+artFor(s.category,i+1)
     +(s.image?'<img class="svc-img" src="'+esc(s.image)+'" alt="Imagen de '+esc(s.name)+'" loading="lazy" decoding="async" onerror="this.remove()">':'')
     +'<span class="cat-tag">'+esc(s.category)+'</span></div>'
-    +'<div class="svc-body"><h3>'+esc(s.name)+'</h3><p class="desc">'+esc(s.desc||'')+'</p>'
+    +'<div class="svc-body"><h3>'+esc(s.name)+'</h3>'
+    +(s.tag?'<p class="svc-tag">'+esc(s.tag)+'</p>':'')
+    +'<p class="desc">'+esc(s.desc||'')+'</p>'
     +'<div class="svc-foot"><span class="price">'+priceHtml+'</span>'
     +'<span class="dur">'+clockIcon()+fmtDur(s.duration)+'</span>'
     +'<button class="btn btn-solid btn-sm" data-action="open-booking" data-service="'+esc(s.id)+'" '+(s.active?'':'disabled')+'>Reservar cita</button>'
@@ -2626,7 +2740,7 @@ function renderHome(){
   +'<div class="steps">'
   +'<article class="step-item"><div class="n">1</div><h3>Elige tratamiento</h3><p>Selecciona tu servicio y añade complementos de nail art o extras si lo deseas.</p></article>'
   +'<article class="step-item"><div class="n">2</div><h3>Fecha y hora</h3><p>Consulta los huecos disponibles de los próximos 14 días, agrupados en mañana y tarde.</p></article>'
-  +'<article class="step-item"><div class="n">3</div><h3>Confirma tu cita</h3><p>Identifícate con tu nombre, teléfono y correo, y confirma. Si quieres, te enviaremos recordatorios de tu cita.</p></article>'
+  +'<article class="step-item"><div class="n">3</div><h3>Confirma tu cita</h3><p>Elige primero tratamiento, día y hora; al confirmar te pediremos identificarte con tu nombre, teléfono y correo. Si quieres, podrás activar los recordatorios de tu cita.</p></article>'
   +'</div></div></section>'
 
   +renderInstallSection()
@@ -2671,7 +2785,8 @@ function bookingCard(b, dim){
   var actions='';
   if(b.status==='confirmada'){
     if(state.cancelTarget===b.id){
-      actions='<div class="confirm-line"><span>¿Cancelar esta cita?</span>'
+      actions='<div class="confirm-line"><span>¿Cancelar esta cita? Al confirmar, el hueco quedará libre.</span>'
+        +policyNoticeHtml('in-confirm')
         +'<button class="btn btn-solid btn-sm" data-action="cancel-yes" data-id="'+esc(b.id)+'">Sí, cancelar</button>'
         +'<button class="btn btn-ghost btn-sm" data-action="cancel-no">No</button></div>';
     }else if(state.lateWithdrawTarget===b.id){
@@ -2685,9 +2800,13 @@ function bookingCard(b, dim){
         : (canSendLateNotice(b,user)
           ? '<button class="btn btn-late btn-sm" data-action="late-open" data-id="'+esc(b.id)+'">Voy a llegar tarde</button>'
           : '');
+      var changeable=canChangeBooking(b);
       actions='<div class="booking-actions">'+lateBtn
-        +'<button class="btn btn-ghost btn-sm" data-action="resched" data-id="'+esc(b.id)+'">Reprogramar</button>'
-        +'<button class="link-btn danger" data-action="cancel-ask" data-id="'+esc(b.id)+'">Cancelar cita</button></div>';
+        +(changeable
+          ? '<button class="btn btn-ghost btn-sm" data-action="resched" data-id="'+esc(b.id)+'">Reprogramar</button>'
+            +'<button class="link-btn danger" data-action="cancel-ask" data-id="'+esc(b.id)+'">Cancelar cita</button>'
+          : '<span class="policy-blocked">'+esc(policyBlockedText(b))+'</span>')
+        +'</div>';
     }
   }else{
     actions='<div class="booking-actions"><button class="link-btn danger" data-action="delete-booking" data-id="'+esc(b.id)+'">Eliminar del historial</button></div>';
@@ -2728,8 +2847,8 @@ function renderCitas(){
       +'<p>Identifícate para ver y gestionar tus citas. Solo tú puedes ver tus reservas.</p></div>'
       +'<section class="block" style="padding-top:18px"><div class="wrap" style="max-width:820px">'
       +'<div class="gate-card"><h3>Tu cuenta del estudio</h3>'
-      +'<p>Para reservar y consultar tus citas necesitamos tu nombre, número de teléfono y correo electrónico. '
-      +'Con tu permiso, también te enviaremos recordatorios de tus citas.</p>'
+      +'<p>Puedes elegir tratamiento, día y hora sin cuenta; para confirmar la reserva y consultar tus citas necesitamos tu nombre, número de teléfono y correo electrónico. '
+      +'Con tu permiso, también podrás activar los recordatorios de tus citas.</p>'
       +'<div class="gate-actions"><button class="btn btn-solid" data-action="open-auth" data-mode="registro">Crear mi cuenta</button>'
       +'<button class="btn btn-ghost" data-action="open-auth" data-mode="login">Ya tengo cuenta</button></div>'
       +'</div></div></section>';
@@ -2752,7 +2871,8 @@ function renderCitas(){
     if(history.length) body+='<p class="group-title">Historial ('+history.length+')</p>'+history.map(function(b){return bookingCard(b,true);}).join('');
   }
   return '<div class="view-head"><p class="eyebrow">Área de cliente</p><h1>Mis citas</h1>'
-    +'<p>Hola, '+esc(firstName(user.nombre))+'. Estas son tus reservas en Natalia López Studio; puedes reprogramar o cancelar las confirmadas en cualquier momento, y si un día vas a llegar tarde, avísanos desde tu cita para que lo tengamos en cuenta.</p></div>'
+    +'<p>Hola, '+esc(firstName(user.nombre))+'. Estas son tus reservas en Natalia López Studio. '
+    +esc(policyText())+' Y si un día vas a llegar tarde, avísanos desde tu cita para que lo tengamos en cuenta.</p></div>'
     +'<section class="block" style="padding-top:18px"><div class="wrap" style="max-width:820px">'+body
     +installStripHtml()+'</div></section>';
 }
@@ -2780,7 +2900,9 @@ function renderCuenta(){
     +'<div class="field" style="margin-top:0"><label for="pfName">Nombre completo</label><input id="pfName" aria-label="Nombre completo" autocomplete="name" value="'+esc(user.nombre)+'"></div>'
     +'<div class="field"><label for="pfPhone">Número de teléfono</label><input id="pfPhone" aria-label="Número de teléfono" type="tel" autocomplete="tel" inputmode="tel" value="'+esc(fmtPhone(user.telefono))+'"></div>'
     +'<div class="field"><label for="pfEmail">Correo electrónico</label><input id="pfEmail" aria-label="Correo electrónico" type="email" autocomplete="email" inputmode="email" value="'+esc(user.email)+'">'
-    +'<p class="muted" style="font-size:12.5px;margin-top:7px;font-weight:300">Es tu usuario para iniciar sesión. Si lo cambias, tus avisos irán al nuevo correo.</p></div>'
+    +'<p class="muted" style="font-size:12.5px;margin-top:7px;font-weight:300">Es tu usuario para iniciar sesión.'
+    +(isReal()&&state.reminderEmailConfigured?' Si lo cambias, tus recordatorios por correo irán a la nueva dirección.':'')
+    +'</p></div>'
     +'<p style="margin-top:18px"><button class="btn btn-solid btn-sm" data-action="profile-save">Guardar datos</button></p>'
     +'<div class="field" style="margin-top:26px"><label for="pfPassNow">Contraseña actual</label>'
     +'<div class="pw-wrap"><input id="pfPassNow" type="password" autocomplete="current-password" placeholder="Tu contraseña actual">'
@@ -2792,9 +2914,7 @@ function renderCuenta(){
     +'</section>'
     +'<section class="admin-block" style="margin-bottom:0"><div class="head"><h3>Recordatorios de cita</h3></div>'
     +switchRow('recordatorios','Recibir recordatorios de mis citas','Te avisaremos de tus citas para que no se te pasen. Solo avisos de tus citas, nunca publicidad.',prefs.recordatorios)
-    +(isReal()
-      ? '<div class="demo-note">Los recordatorios se envían por correo a <strong>'+esc(user.email)+'</strong>. Solo avisos de tus citas, nunca publicidad.</div>'
-      : '<div class="demo-note"><strong>En esta demo</strong> los recordatorios quedan programados en el estudio y, si tienes la app abierta, te avisamos aquí dentro; no se envía ningún correo real.</div>')
+    +'<div class="demo-note">'+esc(reminderChannelNote(user.email))+'</div>'
     +'</section></div>'
     +deleteAccountHtml()
     +installCardHtml()
@@ -2829,7 +2949,9 @@ function isBookableDay(iso){ return isOpenDay(iso)&&!closureFor(iso); }
 function busyIntervals(iso,excludeId){
   return state.bookings.filter(function(b){
     return b.status!=='cancelada'&&b.date===iso&&b.id!==excludeId;
-  }).map(function(b){
+  }).concat(normalizeHolds(state.holds).filter(function(h){
+    return h.date===iso&&h.id!==excludeId;
+  })).map(function(b){
     var s=toMin(b.time);
     return {start:s,end:s+bookingDuration(b),booking:b};
   }).sort(function(a,b){return a.start-b.start;});
@@ -3226,7 +3348,9 @@ function renderRecordatoriosPanel(){
   return '<div class="demo-note" style="margin:0 0 20px"><strong>Bandeja de recordatorios.</strong> '
     +'Cada cita confirmada programa automáticamente los avisos de 24 h, 12 h y 1 h antes (solo los que aún estén en el futuro). '
     +(isReal()
-      ? 'El servidor los envía por correo a la dirección registrada; si el proveedor de correo no está configurado quedan marcados como «sin proveedor configurado» y no se envía nada.'
+      ? (state.reminderEmailConfigured
+        ? 'El envío por correo está configurado: el servidor los envía a la dirección registrada.'
+        : 'El envío por correo aún no está configurado (SMTP): quedan en cola como pendientes y a la clienta no se le promete ningún correo.')
       : 'En esta demo no se envía correo ni SMS real con la página cerrada: quedan programados aquí y, si la clienta tiene la app abierta, se le muestran dentro.')
     +'</div>'
     +'<div class="stat-grid">'
@@ -3811,7 +3935,8 @@ function renderServiciosPanel(){
       +'<div class="svc-thumb" aria-hidden="true">'+artFor(s.category,i+1)
       +(s.image?'<img src="'+esc(s.image)+'" alt="" loading="lazy" onerror="this.remove()">':'')+'</div>'
       +'<div class="name-cell"><input value="'+esc(s.name)+'" data-admin="service-name" data-id="'+esc(s.id)+'" aria-label="Nombre del servicio">'
-      +'<div class="svc-cat-row">'+catSel+(s.desde?'<span class="cat">precio «desde»</span>':'')+'</div></div>'
+      +'<div class="svc-cat-row">'+catSel+(s.desde?'<span class="cat">precio «desde»</span>':'')+'</div>'
+      +'<input class="svc-tag-input" maxlength="48" placeholder="Etiqueta breve opcional (ej.: mantenimiento)" value="'+esc(s.tag||'')+'" data-admin="service-tag" data-id="'+esc(s.id)+'" aria-label="Etiqueta breve de '+esc(s.name)+'"></div>'
       +'<input class="cell-price" type="number" step="0.5" min="0" value="'+s.price+'" data-admin="service-price" data-id="'+esc(s.id)+'" aria-label="Precio en euros">'
       +'<input class="cell-dur" type="number" step="5" min="5" value="'+s.duration+'" data-admin="service-duration" data-id="'+esc(s.id)+'" aria-label="Duración en minutos">'
       +'<button class="toggle cell-toggle'+(s.active?'':' off')+'" data-action="admin-toggle-service" data-id="'+esc(s.id)+'">'+(s.active?'Activo':'Pausado')+'</button>'
@@ -3837,6 +3962,7 @@ function renderServiciosPanel(){
     +'<input id="newSvcPrice" type="number" step="0.5" min="0" placeholder="Precio €" aria-label="Precio en euros" value="'+esc(nd.price)+'">'
     +'<input id="newSvcDur" type="number" step="5" min="5" placeholder="Minutos" aria-label="Duración en minutos" value="'+esc(nd.dur)+'">'
     +'<input id="newSvcDesc" class="full" placeholder="Descripción breve (opcional)" aria-label="Descripción" value="'+esc(nd.desc)+'">'
+    +'<input id="newSvcTag" class="full" maxlength="48" placeholder="Etiqueta breve opcional (ej.: mantenimiento)" aria-label="Etiqueta breve" value="'+esc(nd.tag||'')+'">'
     +'<div class="new-svc-image full">'+newImg
     +'<label class="file-btn">'+(state.newSvcImage?'Cambiar imagen':'Subir imagen')
     +'<input type="file" accept="image/jpeg,image/png,image/webp,image/gif" data-new-svc-file="1" aria-label="Subir imagen del nuevo tratamiento"></label>'
@@ -4082,7 +4208,24 @@ function renderHorarioPanel(){
     +'<div class="field"><label>Días abiertos</label><div class="day-toggles">'+dayBtns+'</div>'
     +'<p class="muted" style="font-size:13px;margin-top:10px;font-weight:300">'+esc(scheduleText())+'.</p>'
     +'<p class="muted" style="font-size:13px;margin-top:6px;font-weight:300">La Agenda y la reserva en línea usan este horario para calcular los huecos libres.</p></div></section>'
+    +renderBookingPolicySection()
     +renderClosuresSection();
+}
+
+function renderBookingPolicySection(){
+  var pol=bookingPolicy();
+  return '<section class="admin-block"><div class="head"><h3>Política de cambios y cancelaciones</h3><span class="live"><i></i>En vivo</span></div>'
+    +'<p class="muted" style="font-size:13.5px;font-weight:300;line-height:1.65;margin-bottom:18px">'
+    +'Define con cuánta antelación puede una clienta reprogramar o cancelar desde «Mis citas». '
+    +'El texto se le muestra antes de confirmar el cambio. No se aplica ninguna penalización económica automática: '
+    +'si está dentro del plazo, la web le pedirá contactar con el estudio.</p>'
+    +'<div class="closure-form">'
+    +'<div class="field" style="margin-top:0"><label for="policyHours">Antelación mínima (horas)</label>'
+    +'<input id="policyHours" type="number" min="0" max="720" step="1" value="'+pol.minNoticeHours+'" data-admin="booking-policy-hours" aria-label="Antelación mínima en horas">'
+    +'<p class="muted" style="font-size:12.5px;margin-top:7px;font-weight:300">Valor inicial prudente: 24 h. Pon 0 si permites cambios hasta el inicio.</p></div>'
+    +'<div class="field full" style="margin-top:0"><label for="policyText">Texto que verá la clienta</label>'
+    +'<textarea id="policyText" rows="3" maxlength="1000" data-admin="booking-policy-text" aria-label="Texto de la política de cambios">'+esc(pol.text)+'</textarea></div>'
+    +'</div>'+policyNoticeHtml('admin-preview')+'</section>';
 }
 
 /* ---------- Backoffice: usuarias ---------- */
@@ -4404,7 +4547,16 @@ function renderAdmin(){
   return '<div class="wrap">'
     +'<div class="admin-head"><div><p class="eyebrow">Backoffice</p><h1>Gestión del estudio</h1>'
     +'<p class="muted" style="font-weight:300;margin-top:6px">Tu agenda personal y la carta pública, organizadas por pestañas. Cada cambio se refleja al instante.</p></div>'
-    +'<button class="btn btn-ghost btn-sm" data-action="admin-logout">Cerrar sesión</button></div>'
+    +'<div class="admin-head-actions"><span class="sync-status" role="status">'
+    +(isReal()
+      ? 'Última sincronización: '+(state.lastSyncAt?esc(fmtDateTime(state.lastSyncAt)):'—')
+      : 'Demostración: guardado en este navegador'+(state.lastSyncAt?' · '+esc(fmtDateTime(state.lastSyncAt)):''))
+    +'</span><button class="btn btn-ghost btn-sm" data-action="admin-logout">Cerrar sesión</button></div></div>'
+    +(state.syncConflict
+      ? '<div class="sync-conflict" role="alert"><strong>Hay cambios más recientes en el servidor.</strong> '
+        +esc(state.syncConflict)
+        +' <button class="btn btn-solid btn-sm" data-action="sync-reload">Recargar datos y revisar</button></div>'
+      : '')
     +(state.adminMsg?'<p class="hint" style="margin-bottom:18px">'+esc(state.adminMsg)+'</p>':'')
     +'<div class="admin-tabs" role="tablist" aria-label="Secciones del panel de administración">'+tabs+'</div>'
     +'<div class="admin-panel" role="tabpanel" id="panel-'+state.adminTab+'" aria-labelledby="tab-'+state.adminTab+'" tabindex="0">'
@@ -4495,7 +4647,8 @@ function renderAuthModal(root){
       +authField('authEmail','Correo electrónico','email','email','tu@correo.es',d.email,'email')
       +pwField('authPass','Contraseña','new-password','Mínimo 8 caracteres')
       +checkRow('auth-consent',auth.consent,'Acepto las condiciones de reserva y el tratamiento de mis datos para gestionar mis citas en el estudio.')
-      +checkRow('auth-rem-consent',auth.remConsent,'Quiero recibir recordatorios de mis citas. Sin publicidad.')
+      +checkRow('auth-rem-consent',auth.remConsent,reminderConsentLabel())
+      +(auth.remConsent?'<div class="demo-note">'+esc(reminderChannelNote(d.email))+'</div>':'')
       +(isReal()
         ? '<div class="demo-note">Tu cuenta se guarda en el servidor del estudio y tu contraseña nunca se almacena en claro.</div>'
         : '<div class="demo-note"><strong>En esta demo</strong> tu cuenta se guarda solo en este navegador y la contraseña se almacena cifrada con hash y sal, nunca en claro.</div>')
@@ -4505,10 +4658,16 @@ function renderAuthModal(root){
       +pwField('authPass','Contraseña','current-password','Tu contraseña')
       +'<p style="margin-top:14px"><button type="button" class="link-btn" data-action="auth-mode" data-mode="recuperar">¿Has olvidado tu contraseña?</button></p>';
   }else{
-    body='<p class="muted" style="font-weight:300;line-height:1.65">Escribe el correo de tu cuenta y te enviaremos un enlace para crear una contraseña nueva.</p>'
+    body='<p class="muted" style="font-weight:300;line-height:1.65">'
+      +(isReal()&&!state.reminderEmailConfigured
+        ? 'El estudio aún no tiene activo el envío de correos, así que de momento no podemos enviarte un enlace de recuperación. Contacta con el estudio para que te ayuden con tu cuenta.'
+        : 'Escribe el correo de tu cuenta y te enviaremos un enlace para crear una contraseña nueva.')
+      +'</p>'
       +authField('authEmail','Correo electrónico','email','email','tu@correo.es',d.email,'email')
       +(isReal()
-        ? '<div class="demo-note">Si el correo tiene cuenta, recibirás un enlace para crear una contraseña nueva. Revisa también la carpeta de spam.</div>'
+        ? (state.reminderEmailConfigured
+          ? '<div class="demo-note">Si el correo tiene cuenta, recibirás un enlace para crear una contraseña nueva. Revisa también la carpeta de spam.</div>'
+          : '<div class="demo-note">El envío de correo no está activo todavía en el estudio.</div>')
         : '<div class="demo-note"><strong>En esta demo no se envía ningún correo real</strong> y no podemos restablecerla por ti.</div>')
       +'<p style="margin-top:14px"><button type="button" class="link-btn" data-action="auth-mode" data-mode="login">Volver a iniciar sesión</button></p>';
   }
@@ -4528,6 +4687,7 @@ function renderAuthModal(root){
     +'<button class="x-btn" data-action="close-modal" aria-label="Cerrar">✕</button></div></div>'
     +'<div class="modal-body">'
     +(auth.notice?'<p class="hint" style="margin-bottom:18px;text-align:left">'+esc(auth.notice)+'</p>':'')
+    +(auth.pending&&auth.pending.booking?pendingBookingHtml(auth.pending.booking):'')
     +tabs
     +'<form id="authForm" novalidate>'+body
     +(auth.error?'<p class="form-error" role="alert">'+esc(auth.error)+'</p>':'')
@@ -4558,7 +4718,9 @@ function afterAuth(user,pending,isNew){
     }
     return;
   }
-  if(pending){
+  if(pending&&pending.booking){
+    restorePendingBooking(pending.booking,user);
+  }else if(pending){
     /* Sin toast: la propia hoja ya muestra que la reserva continúa */
     openBooking(pending.serviceId,pending.extraId);
   }else{
@@ -4610,8 +4772,10 @@ function submitAuth(){
     }
     auth.busy=true; renderModal(true);
     /* Respuesta siempre genérica: no se revela si el correo tiene cuenta */
-    var generic='Si existe una cuenta con '+normalizeEmail(d.email)
-      +', te hemos enviado un enlace para crear una contraseña nueva. Revisa tu correo (también spam).';
+    var generic=state.reminderEmailConfigured
+      ? 'Si existe una cuenta con '+normalizeEmail(d.email)
+        +', te hemos enviado un enlace para crear una contraseña nueva. Revisa tu correo (también spam).'
+      : 'El estudio aún no tiene activo el envío de correos, así que no hemos podido enviarte un enlace. Contacta con el estudio para recuperar el acceso.';
     apiFetch('api/auth/forgot',{method:'POST',body:{email:normalizeEmail(d.email)}})
       .then(function(){
         auth.busy=false; auth.error=''; auth.info=generic; renderModal(true);
@@ -4751,9 +4915,8 @@ function renderRemNotice(root){
     +'<div class="modal-head"><div class="row"><div><p class="eyebrow">Recordatorio</p><h2>Tu cita se acerca</h2></div>'
     +'<button class="x-btn" data-action="rem-notice-close" aria-label="Cerrar">✕</button></div></div>'
     +'<div class="modal-body">'+blocks
-    +'<p class="muted" style="font-size:13px;font-weight:300">Este aviso se te muestra dentro de la app'
-    +(isReal()?' y también lo recibirás en tu correo.':'. En esta demo no se envía ningún correo real.')
-    +'</p></div>'
+    +'<p class="muted" style="font-size:13px;font-weight:300">Este aviso se te muestra dentro de la app. '
+    +esc(reminderChannelNote(currentUser()?currentUser().email:''))+'</p></div>'
     +'<div class="modal-foot"><span class="spacer"></span><div class="foot-actions">'
     +'<button class="btn btn-ghost" data-action="rem-notice-close">Entendido</button>'
     +'<button class="btn btn-solid" data-action="rem-notice-citas">Ver mi cita</button>'
@@ -4934,20 +5097,119 @@ function bkDuration(){
   var s=bkService(); if(!s) return 0;
   return s.duration + bkExtras().reduce(function(a,e){return a+e.duration;},0);
 }
+function holdExpiryText(expiresAt){
+  if(!expiresAt) return '';
+  var d=new Date(expiresAt);
+  return pad(d.getHours())+':'+pad(d.getMinutes());
+}
+function bkHoldActive(){
+  return !!(bk&&bk.holdToken&&bk.holdExpiresAt&&bk.holdExpiresAt>Date.now());
+}
+function releaseHoldToken(token){
+  if(!token||!isReal()) return Promise.resolve();
+  return apiFetch('api/holds/release',{method:'POST',body:{holdToken:token},keepalive:true})
+    .catch(function(){});
+}
+function clearBkHold(release){
+  if(!bk) return;
+  var token=bk.holdToken, busyId=bk.holdBusyId;
+  bk.holdToken=null; bk.holdBusyId=null; bk.holdExpiresAt=null;
+  if(busyId) state.holds=normalizeHolds(state.holds).filter(function(h){return h.id!==busyId;});
+  return release?releaseHoldToken(token):Promise.resolve();
+}
+function createBkHold(){
+  if(bkHoldActive()) return Promise.resolve(true);
+  if(!bk||!bk.serviceId||!bk.date||!bk.time) return Promise.reject(new Error('Elige tratamiento, fecha y hora.'));
+  var released=clearBkHold(true);
+  if(!isReal()){
+    bk.holdToken='demo-'+uid('HOLD').toLowerCase();
+    bk.holdBusyId='hold-'+bk.holdToken;
+    bk.holdExpiresAt=Date.now()+10*60000;
+    state.holds=normalizeHolds(state.holds).concat([{
+      id:bk.holdBusyId,date:bk.date,time:bk.time,duration:bkDuration(),
+      status:'confirmada',busy:true,hold:true,expiresAt:bk.holdExpiresAt
+    }]);
+    return Promise.resolve(true);
+  }
+  return released.then(function(){
+    return apiFetch('api/holds',{method:'POST',body:{
+      serviceId:bk.serviceId,extraIds:bk.extraIds.slice(),date:bk.date,time:bk.time
+    }});
+  }).then(function(r){
+    if(!r.ok||!r.data||!r.data.holdToken){
+      throw new Error(apiMessage(r,'Ese hueco ya no está disponible. Elige otra hora.'));
+    }
+    bk.holdToken=r.data.holdToken;
+    bk.holdBusyId=r.data.holdBusyId||'';
+    bk.holdExpiresAt=tsOf(r.data.expiresAt)||Date.now()+10*60000;
+    state.holds=normalizeHolds(state.holds).filter(function(h){return h.id!==bk.holdBusyId;})
+      .concat([{id:bk.holdBusyId,date:bk.date,time:bk.time,duration:bkDuration(),
+        status:'confirmada',busy:true,hold:true,expiresAt:bk.holdExpiresAt}]);
+    return true;
+  });
+}
+function holdNoteHtml(){
+  if(!bk||!bk.date||!bk.time) return '';
+  if(bkHoldActive()){
+    return '<div class="hold-note" role="status"><strong>Hueco retenido para ti</strong> hasta las '
+      +esc(holdExpiryText(bk.holdExpiresAt))+' mientras confirmas'
+      +(isReal()?'':'. En esta demostración la retención es solo en esta pestaña y no bloquea a otras personas')
+      +'.</div>';
+  }
+  if(bk.holdToken&&bk.holdExpiresAt&&bk.holdExpiresAt<=Date.now()){
+    return '<div class="hold-note is-expired" role="status">La retención temporal ha caducado. '
+      +'Al confirmar comprobaremos de nuevo si el hueco sigue libre.</div>';
+  }
+  return '';
+}
+function pendingBookingSnapshot(){
+  return {
+    serviceId:bk.serviceId,extraIds:bk.extraIds.slice(),date:bk.date,time:bk.time,
+    holdToken:bk.holdToken,holdBusyId:bk.holdBusyId,holdExpiresAt:bk.holdExpiresAt
+  };
+}
+function pendingBookingHtml(pending){
+  var svc=svcById(pending.serviceId);
+  var extras=(pending.extraIds||[]).map(extraById).filter(Boolean);
+  var duration=(svc?svc.duration:0)+extras.reduce(function(a,e){return a+e.duration;},0);
+  var total=(svc?svc.price:0)+extras.reduce(function(a,e){return a+e.price;},0);
+  return summaryHtml(svc?svc.name:'Tratamiento',extras.map(function(e){return e.name;}),
+      pending.date,pending.time,duration,total,!!(svc&&svc.desde))
+    +(pending.holdExpiresAt&&pending.holdExpiresAt>Date.now()
+      ? '<div class="hold-note" role="status"><strong>Hueco retenido para ti</strong> hasta las '
+        +esc(holdExpiryText(pending.holdExpiresAt))+' mientras te identificas'
+        +(isReal()?'':'. En esta demostración la retención es solo en esta pestaña')
+        +'.</div>'
+      : '<div class="hold-note is-expired" role="status">La retención temporal ha caducado; al volver comprobaremos si el hueco sigue libre.</div>');
+}
+function restorePendingBooking(pending,user){
+  bk={step:3,serviceId:pending.serviceId,extraIds:(pending.extraIds||[]).slice(),
+    date:pending.date,time:pending.time,
+    nombre:user.nombre,telefono:fmtPhone(user.telefono),email:user.email,
+    error:'',done:null,doneReminders:[],confirming:false,holdBusy:false,
+    holdToken:pending.holdToken||null,holdBusyId:pending.holdBusyId||null,
+    holdExpiresAt:pending.holdExpiresAt||null};
+  if(bkHoldActive()){ renderModal(); return; }
+  createBkHold().then(function(){
+    renderModal();
+  }).catch(function(err){
+    bk.step=2; bk.time=null; bk.error=err.message||'Ese hueco ya no está disponible. Elige otra hora.';
+    if(isReal()) reloadBootstrap(false).then(function(){ renderModal(true); });
+    else renderModal(true);
+  });
+}
 function openBooking(serviceId, extraId){
   var user=currentUser();
-  if(!user){
-    openAuth('registro',{serviceId:serviceId||null,extraId:extraId||null},
-      'Para reservar primero identifícate con tu nombre, teléfono y correo. Después seguirás con tu reserva justo donde estabas.');
-    return;
-  }
   var firstActive=state.services.filter(function(s){return s.active;})[0];
   bk={step:1, serviceId:serviceId||(firstActive?firstActive.id:null),
       extraIds:extraId?[extraId]:[], date:null, time:null,
-      nombre:user.nombre, telefono:fmtPhone(user.telefono), email:user.email,
-      error:'', done:null, doneReminders:[]};
+      nombre:user?user.nombre:'', telefono:user?fmtPhone(user.telefono):'',
+      email:user?user.email:'',
+      error:'', done:null, doneReminders:[], confirming:false, holdBusy:false,
+      holdToken:null, holdBusyId:null, holdExpiresAt:null};
   renderModal();
 }
+
 /* ---------- Hoja inferior móvil: cierre, foco, arrastre y teclado ----------
    Cerrar anima la hoja hacia abajo (o el modal centrado en escritorio)
    y devuelve el foco al botón que lo abrió, sin tocar el scroll de la
@@ -5034,6 +5296,14 @@ function closeModal(force){
      nunca la tapa. Al cerrar cualquier otro modal, se reintenta la
      invitación que estuviera esperando su momento. */
   var offerAfterBooking=!!(bk&&bk.done&&bk.offerInstall);
+  if(bk&&!bk.done) clearBkHold(true);
+  if(auth&&auth.pending&&auth.pending.booking&&auth.pending.booking.holdToken){
+    releaseHoldToken(auth.pending.booking.holdToken);
+    if(auth.pending.booking.holdBusyId)
+      state.holds=normalizeHolds(state.holds).filter(function(h){
+        return h.id!==auth.pending.booking.holdBusyId;
+      });
+  }
   bk=null; resched=null; adm=null; auth=null; remNotice=null; remPreview=null; late=null; cobro=null; installSheet=null;
   var afterClose=function(){
     if(offerAfterBooking) scheduleInstallInvite('reserva',750);
@@ -5215,12 +5485,10 @@ function renderModal(preserveScroll){
       +summaryHtml(b.serviceName,b.extraNames,b.date,b.time,b.duration,b.total,b.desde)
       +calendarActionsHtml(b,false)
       +(bk.doneReminders&&bk.doneReminders.length
-        ? '<div class="contact-box">Te enviaremos recordatorios de tu cita.'
-          +'<br><span class="muted">'+(isReal()
-            ? 'Te los enviaremos por correo a tu dirección registrada.'
-            : 'En esta demo te avisaremos dentro de la app si la tienes abierta; no se envía ningún correo real.')
-          +'</span></div>'
+        ? '<div class="contact-box">Recordatorios de tu cita activados.'
+          +'<br><span class="muted">'+esc(reminderChannelNote(b.email))+'</span></div>'
         : '')
+      +policyNoticeHtml('in-confirm')
       /* Sin oferta dentro de la confirmación: la invitación de
          instalación aparece como hoja al cerrarla, sin tapar el
          código ni el botón de añadir al calendario */
@@ -5247,7 +5515,8 @@ function renderModal(preserveScroll){
       var sel=bk.serviceId===s.id;
       return '<button type="button" class="pick'+(sel?' sel':'')+'" data-action="bk-service" data-id="'+esc(s.id)+'" '+(s.active?'':'disabled')+'>'
         +'<span class="radio"></span><span><span class="nm">'+esc(s.name)+'</span>'
-        +'<span class="sub" style="display:block">'+esc(s.category)+' · '+fmtDur(s.duration)+(s.active?'':' · Próximamente')+'</span></span>'
+        +'<span class="sub" style="display:block">'+esc(s.category)+' · '+fmtDur(s.duration)
+        +(s.tag?' · '+esc(s.tag):'')+(s.active?'':' · Próximamente')+'</span></span>'
         +'<span class="pr">'+(s.desde?'<small>desde</small>':'')+fmtPrice(s.price)+'</span></button>';
     }).join('');
     var extraPicks=state.extras.map(function(e){
@@ -5265,21 +5534,27 @@ function renderModal(preserveScroll){
       +esc(s?s.name:'')+' · '+fmtDur(bkDuration())+' en total · Natalia López Studio</p>'
       +'<h4 class="lab">Elige día</h4>'+daysHtml(bk.date,'bk-date')
       +'<h4 class="lab">Elige hora</h4><div id="bkSlots">'+slotsHtml(bk.date,bkDuration(),bk.time,'bk-time',null)+'</div>'
-      +'<div id="bkHint">'+bkHintHtml()+'</div>';
+      +'<div id="bkHint">'+bkHintHtml()+'</div>'
+      +(bk.error?'<p class="form-error" role="alert">'+esc(bk.error)+'</p>':'');
   }else{
     var s3=bkService();
+    var user3=currentUser();
     body=summaryHtml(s3?s3.name:'', bkExtras().map(function(e){return e.name;}), bk.date, bk.time, bkDuration(), bkTotal(), !!(s3&&s3.desde))
-      +'<div class="contact-box">Reservas con tu cuenta. Revisa tus datos'
-      +(remindersAllowed(currentUser())
-        ? ': te enviaremos recordatorios de tu cita a este correo.'
-        : '; puedes activar los recordatorios de tus citas en Mi cuenta.')
-      +' Si corriges algo, se guardará también en tu perfil.</div>'
-      +'<div class="field"><label for="bkName">Nombre completo</label><input id="bkName" autocomplete="name" aria-label="Nombre completo" placeholder="Tu nombre" value="'+esc(bk.nombre)+'"></div>'
-      +'<div class="field"><label for="bkPhone">Número de teléfono</label><input id="bkPhone" type="tel" autocomplete="tel" inputmode="tel" aria-label="Número de teléfono" placeholder="600 000 000" value="'+esc(bk.telefono)+'"></div>'
-      +'<div class="field"><label for="bkEmail">Correo electrónico</label><input id="bkEmail" type="email" autocomplete="email" inputmode="email" aria-label="Correo electrónico" placeholder="tu@correo.es" value="'+esc(bk.email||'')+'"></div>'
+      +holdNoteHtml()
+      +policyNoticeHtml()
+      +(user3
+        ? '<div class="contact-box">Reservas con tu cuenta. Revisa tus datos'
+          +(remindersAllowed(user3)
+            ? ': '+esc(reminderChannelNote(user3.email))
+            : '; puedes activar los recordatorios de tus citas en Mi cuenta.')
+          +' Si corriges algo, se guardará también en tu perfil.</div>'
+          +'<div class="field"><label for="bkName">Nombre completo</label><input id="bkName" autocomplete="name" aria-label="Nombre completo" placeholder="Tu nombre" value="'+esc(bk.nombre)+'"></div>'
+          +'<div class="field"><label for="bkPhone">Número de teléfono</label><input id="bkPhone" type="tel" autocomplete="tel" inputmode="tel" aria-label="Número de teléfono" placeholder="600 000 000" value="'+esc(bk.telefono)+'"></div>'
+          +'<div class="field"><label for="bkEmail">Correo electrónico</label><input id="bkEmail" type="email" autocomplete="email" inputmode="email" aria-label="Correo electrónico" placeholder="tu@correo.es" value="'+esc(bk.email||'')+'"></div>'
+        : '<div class="contact-box"><strong>Ya casi está.</strong> Para confirmar necesitamos identificarte con tu nombre, número de teléfono y correo electrónico. '
+          +'Tu selección y el hueco retenido se conservan mientras creas tu cuenta o inicias sesión.</div>')
       +(bk.error?'<p class="form-error" role="alert">'+esc(bk.error)+'</p>':'');
   }
-
   var canNext = bk.step===1 ? !!bkService() : bk.step===2 ? !!(bk.date&&bk.time) : true;
   var foot='<div class="total-block"><div class="total-lab">Total'+(bkService()&&bkService().desde?' desde':'')+(bkDuration()?' · '+fmtDur(bkDuration()):'')+'</div>'
     +'<span class="foot-svc"><span class="foot-svc-name">'+esc(bkService()?bkService().name:'')+'</span>'
@@ -5288,7 +5563,8 @@ function renderModal(preserveScroll){
     +(bk.step>1?'<button class="btn btn-ghost" data-action="bk-back">Atrás</button>':'')
     +(bk.step<3
       ? '<button class="btn btn-solid" data-action="bk-next" '+(canNext?'':'disabled')+'>Continuar</button>'
-      : '<button class="btn btn-solid" data-action="bk-confirm">Confirmar reserva</button>')
+      : '<button class="btn btn-solid" data-action="bk-confirm" '+(bk.confirming?'disabled':'')+'>'
+        +(bk.confirming?'Confirmando…':currentUser()?'Confirmar reserva':'Identifícate para confirmar')+'</button>')
     +'</div>';
 
   /* Cambio de paso: fundido/deslizamiento breve del contenido, sin
@@ -5363,11 +5639,13 @@ function renderResched(root){
     +'<div class="modal-head"><div class="row"><div><p class="eyebrow">Reprogramar</p><h2>'+esc(b.serviceName)+'</h2>'
     +'<p class="muted" style="font-weight:300;margin-top:4px">Actual: '+esc(longDate(b.date))+' · '+esc(b.time)+'</p></div>'
     +'<button class="x-btn" data-action="close-modal" aria-label="Cerrar">✕</button></div></div>'
-    +'<div class="modal-body"><h4 class="lab">Nuevo día</h4>'+daysHtml(resched.date,'rs-date')
+    +'<div class="modal-body">'+policyNoticeHtml()
+    +(canChangeBooking(b)?'':'<p class="form-error" role="alert">'+esc(policyBlockedText(b))+'</p>')
+    +'<h4 class="lab">Nuevo día</h4>'+daysHtml(resched.date,'rs-date')
     +'<h4 class="lab">Nueva hora</h4><div id="rsSlots">'+slotsHtml(resched.date,bookingDuration(b),resched.time,'rs-time',b.id)+'</div></div>'
     +'<div class="modal-foot"><span class="spacer"></span><div class="foot-actions">'
     +'<button class="btn btn-ghost" data-action="close-modal">Cancelar</button>'
-    +'<button class="btn btn-solid" data-action="rs-confirm" '+((resched.date&&resched.time)?'':'disabled')+'>Reprogramar</button>'
+    +'<button class="btn btn-solid" data-action="rs-confirm" '+((resched.date&&resched.time&&canChangeBooking(b))?'':'disabled')+'>Reprogramar</button>'
     +'</div></div></div></div>';
   if(prevScroll){ var nb=root.querySelector('.modal-body'); if(nb) nb.scrollTop=prevScroll; }
 }
@@ -5664,7 +5942,9 @@ function saveAdminBooking(){
     }
     var clash=findOverlap(adm.date,start,p.duration,adm.editingId);
     if(clash){
-      return admFail('Solapa con la cita de '+clash.nombre+' ('+clash.time+' – '+bookingEnd(clash)+', '+clash.serviceName+'). Elige otro hueco.');
+      return admFail(clash.hold
+        ? 'Ese hueco está retenido temporalmente mientras una clienta confirma su reserva en línea. Elige otro hueco o espera unos minutos.'
+        : 'Solapa con la cita de '+clash.nombre+' ('+clash.time+' – '+bookingEnd(clash)+', '+clash.serviceName+'). Elige otro hueco.');
     }
   }
   var keep=admUnchanged();
@@ -5719,11 +5999,16 @@ function saveAdminBooking(){
 }
 
 function confirmBooking(){
+  if(!bk||bk.confirming) return;
   var user=currentUser();
   if(!user){
-    var pending={serviceId:bk.serviceId,extraId:bk.extraIds[0]||null};
+    var pending=pendingBookingSnapshot();
+    var notice='Tu selección se conserva. Identifícate con tu nombre, teléfono y correo para confirmar la reserva'
+      +(pending.holdExpiresAt&&pending.holdExpiresAt>Date.now()
+        ? '; el hueco queda retenido para ti hasta las '+holdExpiryText(pending.holdExpiresAt)+'.'
+        : '.');
     bk=null;
-    openAuth('registro',pending,'Para confirmar la reserva primero identifícate con tu nombre, teléfono y correo.');
+    openAuth('registro',{booking:pending},notice);
     return;
   }
   var get=function(id){ var el=document.getElementById(id); return el?el.value.trim():''; };
@@ -5737,38 +6022,82 @@ function confirmBooking(){
   if(emailOwner&&emailOwner.id!==user.id){ bk.error='Ese correo ya pertenece a otra cuenta. Usa el correo de tu cuenta o corrígelo en tu perfil.'; renderModal(true); return; }
   var phoneOwner=userByPhone(bk.telefono);
   if(phoneOwner&&phoneOwner.id!==user.id){ bk.error='Ese teléfono ya pertenece a otra cuenta. Usa tu número o corrígelo en tu perfil.'; renderModal(true); return; }
-  /* Revalidar hueco por si la disponibilidad cambió mientras tanto */
-  if(availableSlots(bk.date,bkDuration(),null).indexOf(bk.time)===-1){
-    var bkClosure=closureFor(bk.date);
-    bk.error=bkClosure
-      ? 'El estudio estará cerrado ese día ('+closureLabel(bkClosure)+'). Vuelve al paso anterior y elige otra fecha.'
-      : 'Ese hueco acaba de ocuparse. Vuelve al paso anterior y elige otra hora.';
-    renderModal(true); return;
-  }
-  /* Los datos corregidos aquí se guardan en la cuenta */
-  user.nombre=bk.nombre;
-  user.telefono=normalizePhone(bk.telefono);
-  user.email=bk.email;
-  var s=bkService();
-  var booking={
-    id:uid('NL'), serviceId:s.id, serviceName:s.name,
-    extraIds:bk.extraIds.slice(), extraNames:bkExtras().map(function(e){return e.name;}),
-    date:bk.date, time:bk.time, duration:bkDuration(), total:bkTotal(), desde:!!s.desde,
-    nombre:user.nombre, telefono:user.telefono, email:user.email, userId:user.id,
-    origen:'online', status:'confirmada', created:Date.now(), calSeq:0,
-    cobrado:null, cobradoAt:null
+
+  var finish=function(){
+    /* Revalidar hueco por si la disponibilidad cambió mientras tanto;
+       nuestra propia retención no bloquea la confirmación. */
+    if(availableSlots(bk.date,bkDuration(),bk.holdBusyId).indexOf(bk.time)===-1){
+      var bkClosure=closureFor(bk.date);
+      bk.step=2; bk.time=null;
+      bk.error=bkClosure
+        ? 'El estudio estará cerrado ese día ('+closureLabel(bkClosure)+'). Elige otra fecha.'
+        : 'Ese hueco acaba de ocuparse. Elige otra hora; tu tratamiento y complementos se conservan.';
+      clearBkHold(true);
+      renderModal(true);
+      return;
+    }
+    user.nombre=bk.nombre;
+    user.telefono=normalizePhone(bk.telefono);
+    user.email=bk.email;
+    var s=bkService();
+    var booking={
+      id:uid('NL'), serviceId:s.id, serviceName:s.name,
+      extraIds:bk.extraIds.slice(), extraNames:bkExtras().map(function(e){return e.name;}),
+      date:bk.date, time:bk.time, duration:bkDuration(), total:bkTotal(), desde:!!s.desde,
+      nombre:user.nombre, telefono:user.telefono, email:user.email, userId:user.id,
+      origen:'online', status:'confirmada', created:Date.now(), calSeq:0,
+      cobrado:null, cobradoAt:null
+    };
+    state.bookings.push(booking);
+    var created=scheduleReminders(booking);
+    var done=function(savedBooking){
+      clearBkHold(false);
+      bk.confirming=false;
+      bk.done=savedBooking||booking;
+      bk.doneReminders=created;
+      bk.error='';
+      bk.offerInstall=shouldOfferInstallAfterBooking();
+      renderNav();
+      renderModal();
+    };
+    if(!isReal()){
+      saveAll();
+      done(booking);
+      return;
+    }
+    bk.confirming=true;
+    renderModal(true);
+    syncNow().then(function(r){
+      if(r&&r.ok){
+        var saved=state.bookings.filter(function(x){return x.id===booking.id;})[0]||booking;
+        done(saved);
+        return;
+      }
+      /* El servidor no confirmó: no mostramos una reserva falsa. */
+      state.bookings=state.bookings.filter(function(x){return x.id!==booking.id;});
+      bk.confirming=false;
+      bk.step=2; bk.time=null;
+      bk.error=(r&&r.data&&r.data.error)
+        ? String(r.data.error)
+        : 'No hemos podido confirmar la reserva. Revisa tu conexión y elige de nuevo la hora.';
+      clearBkHold(true);
+      reloadBootstrap(false).then(function(){ renderModal(true); });
+    });
   };
-  state.bookings.push(booking);
-  var created=scheduleReminders(booking);
-  saveAll();
-  renderNav();
-  bk.done=booking; bk.doneReminders=created; bk.error='';
-  /* Invitación de instalación tras reservar: se decide aquí si toca
-     ofrecerla, pero la hoja espera a que la confirmación se cierre
-     (ver closeModal) para no tapar el código ni el calendario. Al
-     mostrarse queda registrada y no se insiste en mucho tiempo. */
-  bk.offerInstall=shouldOfferInstallAfterBooking();
-  renderModal();
+
+  if(bkHoldActive()){ finish(); return; }
+  bk.confirming=true;
+  renderModal(true);
+  createBkHold().then(function(){
+    bk.confirming=false;
+    finish();
+  }).catch(function(err){
+    bk.confirming=false;
+    bk.step=2; bk.time=null;
+    bk.error=err.message||'Ese hueco ya no está disponible. Elige otra hora.';
+    if(isReal()) reloadBootstrap(false).then(function(){ renderModal(true); });
+    else renderModal(true);
+  });
 }
 
 /* ---------- Cierres: guardar con validación y aviso de citas afectadas ---------- */
@@ -5831,7 +6160,8 @@ function readNewSvcDraft(){
   var get=function(id){ var el=document.getElementById(id); return el?el.value:''; };
   if(!document.getElementById('newSvcName')) return state.newSvcDraft;
   state.newSvcDraft={name:get('newSvcName'),cat:get('newSvcCat')||'Manicura',
-    price:get('newSvcPrice'),dur:get('newSvcDur'),desc:get('newSvcDesc'),url:get('newSvcUrl')};
+    price:get('newSvcPrice'),dur:get('newSvcDur'),desc:get('newSvcDesc'),
+    tag:get('newSvcTag').trim().slice(0,48),url:get('newSvcUrl')};
   return state.newSvcDraft;
 }
 /* Galería: borrador de alta, errores e imagen con control de espacio */
@@ -6077,7 +6407,7 @@ document.addEventListener('click',function(ev){
       syncUserReminders(pu);
       saveAll();
       state.profileMsg=pu.prefs.recordatorios
-        ? 'Recordatorios activados: te avisaremos de tus próximas citas.'
+        ? 'Recordatorios activados. '+reminderChannelNote(pu.email)
         : 'Recordatorios desactivados: no te enviaremos avisos de tus citas.';
       state.profileError='';
       renderKeepScroll();
@@ -6207,13 +6537,14 @@ document.addEventListener('click',function(ev){
     else toast('La cita de esta notificación ya no existe en la agenda.');
   }
 
-  else if(action==='bk-service'){ bk.serviceId=id; bk.time=null; updateBkPicks(); }
+  else if(action==='bk-service'){ clearBkHold(true); bk.serviceId=id; bk.time=null; bk.error=''; updateBkPicks(); }
   else if(action==='bk-extra'){
     var i=bk.extraIds.indexOf(id);
     if(i===-1) bk.extraIds.push(id); else bk.extraIds.splice(i,1);
-    bk.time=null; updateBkPicks();
+    clearBkHold(true); bk.time=null; bk.error=''; updateBkPicks();
   }
   else if(action==='bk-date'){
+    clearBkHold(true); bk.error='';
     bk.date=el.getAttribute('data-date'); bk.time=null;
     markSelected('[data-action="bk-date"]','data-date',bk.date);
     var bkSlots=document.getElementById('bkSlots');
@@ -6221,24 +6552,48 @@ document.addEventListener('click',function(ev){
     updateBkStep2();
   }
   else if(action==='bk-time'){
+    clearBkHold(true); bk.error='';
     bk.time=el.getAttribute('data-time');
     markSelected('[data-action="bk-time"]','data-time',bk.time);
     updateBkStep2();
   }
-  else if(action==='bk-back'){ bk._dir=-1; bk.step=Math.max(1,bk.step-1); bk.error=''; renderModal(); }
+  else if(action==='bk-back'){
+    bk._dir=-1;
+    if(bk.step===3) clearBkHold(true);
+    bk.step=Math.max(1,bk.step-1); bk.error=''; renderModal();
+  }
   else if(action==='bk-next'){
     bk._dir=1;
-    if(bk.step===1&&bkService()) bk.step=2;
-    else if(bk.step===2&&bk.date&&bk.time) bk.step=3;
-    bk.error=''; renderModal();
-    var body=document.querySelector('.modal-body'); if(body) body.scrollTop=0;
+    if(bk.step===1&&bkService()){
+      bk.step=2; bk.error=''; renderModal();
+      var body1=document.querySelector('.modal-body'); if(body1) body1.scrollTop=0;
+    }else if(bk.step===2&&bk.date&&bk.time&&!bk.holdBusy){
+      bk.holdBusy=true; bk.error='';
+      el.disabled=true; el.textContent='Reteniendo hueco…';
+      createBkHold().then(function(){
+        bk.holdBusy=false; bk.step=3; bk.error=''; renderModal();
+        var body2=document.querySelector('.modal-body'); if(body2) body2.scrollTop=0;
+      }).catch(function(err){
+        bk.holdBusy=false; bk.time=null;
+        bk.error=err.message||'Ese hueco ya no está disponible. Elige otra hora.';
+        if(isReal()) reloadBootstrap(false).then(function(){ renderModal(true); });
+        else renderModal(true);
+      });
+    }
   }
   else if(action==='bk-confirm'){ confirmBooking(); }
 
-  else if(action==='cancel-ask'){ state.cancelTarget=id; render(); }
+  else if(action==='cancel-ask'){
+    var cb=bookingById(id);
+    if(cb&&!canChangeBooking(cb)){ toast(policyBlockedText(cb)); return; }
+    state.cancelTarget=id; render();
+  }
   else if(action==='cancel-no'){ state.cancelTarget=null; render(); }
   else if(action==='cancel-yes'){
     var b=state.bookings.filter(function(x){return x.id===id;})[0];
+    if(b&&!canChangeBooking(b)){
+      state.cancelTarget=null; render(); toast(policyBlockedText(b)); return;
+    }
     var hadLate=!!(b&&activeLateNotice(b.id));
     if(b){
       b.status='cancelada'; cancelReminders(b.id);
@@ -6246,7 +6601,7 @@ document.addEventListener('click',function(ev){
       saveAll();
     }
     state.cancelTarget=null; state.lateWithdrawTarget=null; render();
-    toast(hadLate?'Cita cancelada: recordatorios y aviso de retraso anulados':'Cita cancelada y recordatorios anulados');
+    toast(hadLate?'Cita cancelada y hueco liberado: recordatorios y aviso de retraso anulados':'Cita cancelada y hueco liberado; recordatorios anulados');
   }
   else if(action==='delete-booking'){
     cancelReminders(id);
@@ -6254,7 +6609,11 @@ document.addEventListener('click',function(ev){
     state.bookings=state.bookings.filter(function(x){return x.id!==id;});
     saveAll(); render(); toast('Cita eliminada del historial');
   }
-  else if(action==='resched'){ resched={id:id,date:null,time:null}; renderModal(); }
+  else if(action==='resched'){
+    var rcb=bookingById(id);
+    if(rcb&&!canChangeBooking(rcb)){ toast(policyBlockedText(rcb)); return; }
+    resched={id:id,date:null,time:null}; renderModal();
+  }
   else if(action==='rs-date'){
     resched.date=el.getAttribute('data-date'); resched.time=null;
     markSelected('[data-action="rs-date"]','data-date',resched.date);
@@ -6268,10 +6627,12 @@ document.addEventListener('click',function(ev){
     resched.time=el.getAttribute('data-time');
     markSelected('[data-action="rs-time"]','data-time',resched.time);
     var rsBtn2=document.querySelector('[data-action="rs-confirm"]');
-    if(rsBtn2) rsBtn2.disabled=false;
+    var rsb2=bookingById(resched.id);
+    if(rsBtn2) rsBtn2.disabled=!(rsb2&&canChangeBooking(rsb2));
   }
   else if(action==='rs-confirm'){
     var rb=state.bookings.filter(function(x){return x.id===resched.id;})[0];
+    if(rb&&!canChangeBooking(rb)){ toast(policyBlockedText(rb)); return; }
     if(rb&&resched.date&&resched.time){
       var rsClosure=closureFor(resched.date);
       if(rsClosure||availableSlots(resched.date,bookingDuration(rb),rb.id).indexOf(resched.time)===-1){
@@ -6705,6 +7066,12 @@ document.addEventListener('click',function(ev){
       toast('Foto quitada de «'+gRem.title+'»: vuelve el panel de muestra editable.');
     }
   }
+  else if(action==='sync-reload'){
+    state.syncConflict='';
+    reloadBootstrap(true).then(function(ok){
+      toast(ok?'Datos recargados: revisa el cambio antes de volver a guardar.':'No se pudieron recargar los datos.');
+    });
+  }
   else if(action==='admin-logout'){
     state.adminTab='resumen'; state.agendaConfirm=null; state.highlightBookingId=null;
     if(isReal()){
@@ -6743,7 +7110,7 @@ document.addEventListener('click',function(ev){
     }
     var newSvc={id:uid('svc').toLowerCase(),name:name,
       category:nd2.cat,price:price,desde:false,duration:dur,active:true,
-      desc:nd2.desc.trim(),image:state.newSvcImage||''};
+      desc:nd2.desc.trim(),tag:(nd2.tag||'').trim().slice(0,48),image:state.newSvcImage||''};
     state.services.push(newSvc);
     if(!store.set('services',state.services)){
       state.services.pop();
@@ -6751,7 +7118,7 @@ document.addEventListener('click',function(ev){
       renderKeepScroll(); return;
     }
     state.adminMsg=''; state.newSvcImage=''; state.newSvcImageError='';
-    state.newSvcDraft={name:'',cat:'Manicura',price:'',dur:'',desc:'',url:''};
+    state.newSvcDraft={name:'',cat:'Manicura',price:'',dur:'',desc:'',tag:'',url:''};
     saveAll(); renderKeepScroll();
     toast('Tratamiento añadido a la carta'+(newSvc.image?' con su imagen enlazada':''));
   }
@@ -6777,6 +7144,7 @@ document.addEventListener('click',function(ev){
     state.extras=JSON.parse(JSON.stringify(DEFAULT_EXTRAS));
     state.avail=JSON.parse(JSON.stringify(DEFAULT_AVAIL));
     state.closures=[];
+    state.bookingPolicy=normalizeBookingPolicy(null);
     state.closureDraft={start:'',end:'',reason:'Vacaciones',note:''};
     state.closureEditingId=null; state.closureError=''; state.closurePending=null; state.closureDeleteId=null;
     state.pendingImage=null; state.imageError=null; state.newSvcImage=''; state.newSvcImageError='';
@@ -6916,6 +7284,14 @@ document.addEventListener('change',function(ev){
   else if(kind==='service-category'){ var sc=svcById(id); if(sc&&CATEGORIES.indexOf(v)!==-1) sc.category=v; }
   else if(kind==='service-price'){ var s2=svcById(id); var p=parseFloat(v); if(s2&&p>=0) s2.price=p; }
   else if(kind==='service-duration'){ var s3=svcById(id); var d=parseInt(v,10); if(s3&&d>0) s3.duration=d; }
+  else if(kind==='service-tag'){ var st=svcById(id); if(st) st.tag=v.trim().slice(0,48); }
+  else if(kind==='booking-policy-hours'){
+    var ph=Math.round(parseFloat(v));
+    if(isFinite(ph)) state.bookingPolicy.minNoticeHours=Math.min(720,Math.max(0,ph));
+  }
+  else if(kind==='booking-policy-text'){
+    state.bookingPolicy.text=v.trim().slice(0,1000)||DEFAULT_BOOKING_POLICY.text;
+  }
   else if(kind==='extra-name'){ var e=extraById(id); if(e&&v.trim()) e.name=v.trim(); }
   else if(kind==='extra-price'){ var e2=extraById(id); var p2=parseFloat(v); if(e2&&p2>=0) e2.price=p2; }
   else if(kind==='extra-duration'){ var e3=extraById(id); var d2=parseInt(v,10); if(e3&&d2>0) e3.duration=d2; }
@@ -7087,6 +7463,14 @@ function refreshSharedState(){
   }
   var storedGallery=normalizeGallery(store.get('gallery',null));
   var storedGallerySettings=normalizeGallerySettings(store.get('gallerySettings',null));
+  var storedPolicy=normalizeBookingPolicy(store.get('bookingPolicy',null));
+  if(JSON.stringify(storedPolicy)!==JSON.stringify(state.bookingPolicy)){
+    state.bookingPolicy=storedPolicy; changed=true;
+  }
+  var storedServices=normalizeServices(store.get('services',null));
+  if(JSON.stringify(storedServices)!==JSON.stringify(state.services)){
+    state.services=storedServices; changed=true;
+  }
   if(JSON.stringify(storedGallery)!==JSON.stringify(state.gallery)){
     state.gallery=storedGallery; changed=true;
   }
@@ -7104,7 +7488,8 @@ function refreshSharedState(){
 window.addEventListener('storage',function(ev){
   if(NL_MODE!=='demo') return;
   if(ev.key==='nl_notifications'||ev.key==='nl_bookings'
-      ||ev.key==='nl_gallery'||ev.key==='nl_gallerySettings') refreshSharedState();
+      ||ev.key==='nl_gallery'||ev.key==='nl_gallerySettings'
+      ||ev.key==='nl_bookingPolicy'||ev.key==='nl_services') refreshSharedState();
   /* Descartada o mostrada en otra pestaña: aquí tampoco se insiste */
   if((ev.key==='nl_installOfferDismissedAt'||ev.key==='nl_installOfferShownAt')
       &&installInvite&&installInvite.phase==='ask') hideInstallInvite();
@@ -7115,4 +7500,16 @@ document.addEventListener('visibilitychange',function(){
   if(syncInFlight||syncDirty) return;
   if(document.querySelector('#modalRoot .modal')||typingInField()) return;
   reloadBootstrap(true);
+});
+/* Si la pestaña se cierra con un hueco retenido, se libera al momento;
+   si no llega, la retención caduca sola en el servidor. */
+window.addEventListener('beforeunload',function(){
+  var token=(bk&&!bk.done&&bk.holdToken)
+    ||(auth&&auth.pending&&auth.pending.booking&&auth.pending.booking.holdToken);
+  if(token&&isReal()&&navigator.sendBeacon){
+    try{
+      navigator.sendBeacon('api/holds/release',
+        new Blob([JSON.stringify({holdToken:token})],{type:'application/json'}));
+    }catch(e){}
+  }
 });

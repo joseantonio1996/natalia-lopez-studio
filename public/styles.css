@@ -1433,3 +1433,26 @@ nav.main button:hover::after,nav.main button.active::after{transform:scaleX(1)}
 .danger-zone p{color:var(--mute);font-weight:300;line-height:1.65;font-size:14px}
 .btn-danger{border-color:#D8A7A2;color:var(--danger);background:transparent}
 .btn-danger:hover:not(:disabled){background:var(--danger);border-color:var(--danger);color:#fff}
+
+/* Mejoras UX prioritarias: etiquetas, retención, política y sincronización */
+.svc-tag{display:inline-flex;align-self:flex-start;margin:0 0 10px;padding:4px 10px;border:1px solid #E7DCC4;border-radius:999px;background:#FCF8EF;color:var(--champdark);font-size:10px;letter-spacing:.18em;text-transform:uppercase;font-weight:700}
+.svc-tag-input{margin-top:8px;max-width:340px;font-size:13px}
+.hold-note{margin:16px 0;padding:13px 16px;border:1px solid #DCE5D2;border-radius:14px;background:#F4F7EE;color:#43513A;font-size:13.5px;line-height:1.6;font-weight:300}
+.hold-note strong{color:#33402B}
+.hold-note.is-expired{border-color:#EAD9A8;background:#FDF6E3;color:#5C4A1A}
+.policy-note{margin:16px 0;padding:13px 16px;border:1px solid #EFE4CB;border-radius:14px;background:#FCF8EF;color:#5C5546;font-size:13.5px;line-height:1.65;font-weight:300}
+.policy-note strong{color:var(--champdark)}
+.policy-note.in-confirm{flex:1 1 100%;margin:4px 0}
+.policy-note.admin-preview{margin-top:18px}
+.policy-blocked{flex:1 1 100%;font-size:13px;line-height:1.6;color:var(--mute);font-weight:300}
+.admin-head-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-left:auto}
+.admin-head-actions .btn{margin-left:0}
+.sync-status{font-size:12.5px;color:var(--mute);font-weight:300;white-space:nowrap}
+.sync-conflict{margin:0 0 18px;padding:15px 17px;border:1px solid #EAC9BC;border-radius:16px;background:#FBF3F2;color:#6B3A2E;font-size:14px;line-height:1.65;font-weight:300}
+.sync-conflict .btn{margin-left:10px;vertical-align:middle}
+@media (max-width:767px){
+  .admin-head-actions{margin-left:0}
+  .sync-status{white-space:normal}
+  .sync-conflict .btn{display:block;margin:12px 0 0;min-height:44px}
+  .svc-tag-input{max-width:none;min-height:44px}
+}
