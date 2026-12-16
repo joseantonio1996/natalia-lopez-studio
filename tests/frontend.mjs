@@ -25,6 +25,13 @@ check('pestaña Usuarias en backoffice', app.includes("'usuarias'") || app.inclu
 check('pestañas backoffice completas', ['Resumen','Agenda','Estadísticas','Notificaciones','Recordatorios','Servicios','Galería','Complementos','Horario']
   .every(t => app.includes(t)));
 check('estadísticas con importe cobrado', app.includes('cobrado') && app.includes('Estadísticas'));
+check('reserva antes del registro con selección conservada', app.includes('pending.booking') && app.includes('Identifícate para confirmar') && !/function openBooking[\s\S]{0,300}openAuth\('registro'/.test(app));
+check('retención temporal de hueco en frontend', app.includes('api/holds') && app.includes('Hueco retenido para ti') && app.includes('api/holds/release'));
+check('concurrencia optimista con recarga', app.includes('baseSyncVersion') && app.includes('sync-conflict') && app.includes('Recargar datos y revisar') && app.includes('Última sincronización'));
+check('política de cambios visible y configurable', app.includes('bookingPolicy') && app.includes('Política de cambios') && app.includes('booking-policy-hours'));
+check('canal recordatorios según capacidad servidor', app.includes('reminderEmailConfigured') && app.includes('aún no tiene activo el envío por correo'));
+check('etiqueta de servicio editable y visible', app.includes('service-tag') && app.includes('svc-tag') && app.includes('s.tag'));
+check('sin prometer correo verificado', !/correo verificado|cuenta verificada/i.test(app));
 check('añadir a calendario Google/Outlook/ics', app.includes('googleCalUrl') && app.includes('outlookCalUrl') && app.includes('icsContent'));
 check('manifest standalone con iconos y shortcuts', manifest.display === 'standalone'
   && manifest.icons.some(i => i.sizes === '192x192') && manifest.icons.some(i => i.sizes === '512x512')

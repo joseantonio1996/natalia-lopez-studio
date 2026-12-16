@@ -64,6 +64,9 @@ try {
   check('galería semilla de muestras sin foto real', r.json.gallery.length === 4 && r.json.gallery.every(g => g.sample && !g.image));
   check('anónimo sin datos personales', r.json.users.length === 0 && r.json.bookings.every(b => b.busy && !b.nombre));
   check('horario Lun-Sáb 10-20', r.json.avail.open === '10:00' && r.json.avail.close === '20:00' && r.json.avail.days.length === 6);
+  check('política de cambios por defecto editable (24 h)', r.json.bookingPolicy.minNoticeHours === 24 && /24 horas/.test(r.json.bookingPolicy.text));
+  check('canal recordatorios honesto sin SMTP', r.json.reminderEmailConfigured === false);
+  check('versión de sincronización y retenciones en bootstrap', Number.isInteger(r.json.syncVersion) && Array.isArray(r.json.holds));
   r = await anon.req('POST', '/api/sync', { bookings: [] });
   check('sync sin sesión 401', r.status === 401);
 
@@ -73,6 +76,21 @@ try {
   check('registro email duplicado 409', r.status === 409);
   r = await bea.req('POST', '/api/auth/register', { nombre: 'Bea Prueba', telefono: '+34 600 222 333', email: 'bea@ejemplo.es', password: 'clave-bea-123', consent: true, remConsent: false });
   check('registro segunda clienta', r.status === 200 || r.status === 201);
+
+  // Retención temporal: una visitante retiene, otra no puede ocupar el hueco.
+  const holdDay = futureOpenDay(11);
+  r = await anon.req('POST', '/api/holds', { serviceId: 'man-sin', extraIds: [], date: holdDay, time: '10:00' });
+  check('visitante retiene hueco 10 min', r.status === 201 && !!r.json.holdToken && !!r.json.expiresAt, JSON.stringify(r.json));
+  const firstHold = r.json.holdToken;
+  r = await anon.req('POST', '/api/holds', { serviceId: 'man-sin', extraIds: [], date: holdDay, time: '10:00' });
+  check('segunda retención solapada rechazada', r.status === 409 && r.json.code === 'slot-held', JSON.stringify(r.json));
+  r = await anon.req('GET', '/api/bootstrap');
+  check('retención visible anonimizada en bootstrap', r.json.holds.length === 1 && r.json.holds[0].busy && !r.json.holds[0].nombre);
+  r = await anon.req('POST', '/api/holds/release', { holdToken: firstHold });
+  check('liberar retención', r.status === 200);
+  r = await anon.req('POST', '/api/holds', { serviceId: 'man-sin', extraIds: [], date: holdDay, time: '10:00' });
+  check('hueco libre tras liberar', r.status === 201 && !!r.json.holdToken);
+  const anaHold = r.json.holdToken;
 
   const day = futureOpenDay(9);
   let boot = (await ana.req('GET', '/api/bootstrap')).json;
@@ -87,6 +105,20 @@ try {
   const saved = r.json.bookings.find(b => b.id === 'NL-TEST1');
   check('servidor recalcula duración/total y oculta cobrado', saved && saved.duration === 100 && Math.abs(saved.total - 25.5) < 0.01 && !('cobrado' in saved), JSON.stringify(saved));
   check('recordatorios 24/12/1 programados', r.json.reminders.filter(x => x.bookingId === 'NL-TEST1').length === 3);
+  boot = (await ana.req('GET', '/api/bootstrap')).json;
+  const heldBooking = {
+    id: 'NL-HELD1', serviceId: 'man-sin', serviceName: 'x', extraIds: [], extraNames: [],
+    date: holdDay, time: '10:00', duration: 1, total: 0, nombre: 'Ana Prueba', telefono: '600111222',
+    email: 'ana@ejemplo.es', userId: boot.user.id, origen: 'online', status: 'confirmada',
+    created: Date.now(), calSeq: 0,
+  };
+  r = await ana.req('POST', '/api/sync', {
+    baseSyncVersion: boot.syncVersion, holdToken: anaHold,
+    bookings: [...boot.bookings.filter(b => !b.busy), heldBooking],
+    notifications: boot.notifications, users: [boot.user],
+  });
+  check('confirmación con retención aceptada', r.status === 200 && r.json.bookings.some(b => b.id === 'NL-HELD1'), JSON.stringify(r.json).slice(0, 300));
+  check('retención consumida al confirmar', r.json.holds.length === 0);
 
   boot = (await bea.req('GET', '/api/bootstrap')).json;
   check('otra clienta solo ve hueco ocupado anonimizado', boot.bookings.some(b => b.busy && b.date === day) && !boot.bookings.some(b => b.nombre === 'Ana Prueba'));
@@ -123,6 +155,48 @@ try {
   check('admin completa con cobrado, cierre, imagen y galería', r.status === 200, JSON.stringify(r.json).slice(0, 300));
   check('cobrado guardado 25', r.json.bookings.find(b => b.id === 'NL-TEST1').cobrado === 25);
   check('recordatorios anulados al completar', r.json.reminders.filter(x => x.bookingId === 'NL-TEST1' && (x.estado === 'programado' || x.estado === 'pendiente')).length === 0);
+
+  // Etiqueta editable + concurrencia optimista entre dos sesiones admin.
+  const admin2 = client();
+  r = await admin2.req('POST', '/api/auth/login', { email: 'admin@ejemplo.es', password: 'admin-prueba-123' });
+  check('segunda sesión admin', r.status === 200);
+  const bootA = (await admin.req('GET', '/api/bootstrap')).json;
+  const bootB = (await admin2.req('GET', '/api/bootstrap')).json;
+  bootA.services = bootA.services.map(sv => sv.id === 'man-gel' ? { ...sv, tag: 'mantenimiento' } : sv);
+  r = await admin.req('POST', '/api/sync', bootA);
+  check('admin guarda etiqueta de servicio', r.status === 200 && r.json.services.find(sv => sv.id === 'man-gel').tag === 'mantenimiento');
+  bootB.services = bootB.services.map(sv => sv.id === 'man-gel' ? { ...sv, tag: 'sobrescrita' } : sv);
+  r = await admin2.req('POST', '/api/sync', bootB);
+  check('guardado admin obsoleto rechazado sin sobrescribir', r.status === 409 && r.json.code === 'sync-conflict', JSON.stringify(r.json));
+  boot = (await admin2.req('GET', '/api/bootstrap')).json;
+  check('etiqueta conservada tras conflicto', boot.services.find(sv => sv.id === 'man-gel').tag === 'mantenimiento');
+  r = await admin2.req('POST', '/api/sync', boot);
+  check('tras recargar, admin puede guardar', r.status === 200 && r.json.syncVersion > boot.syncVersion);
+
+  // Política de cambios: con antelación enorme, la clienta no puede cancelar;
+  // al volver a 24 h, sí puede cancelar una cita lejana.
+  boot = (await admin.req('GET', '/api/bootstrap')).json;
+  boot.bookingPolicy = { minNoticeHours: 720, text: 'Política de prueba: cambios con 30 días.' };
+  r = await admin.req('POST', '/api/sync', boot);
+  check('admin edita política de cambios', r.status === 200 && r.json.bookingPolicy.minNoticeHours === 720);
+  boot = (await ana.req('GET', '/api/bootstrap')).json;
+  r = await ana.req('POST', '/api/sync', {
+    baseSyncVersion: boot.syncVersion,
+    bookings: boot.bookings.filter(b => !b.busy).map(b => b.id === 'NL-HELD1' ? { ...b, status: 'cancelada' } : b),
+    notifications: boot.notifications, users: [boot.user],
+  });
+  check('cancelación dentro de plazo rechazada por política', r.status === 409 && r.json.code === 'policy-notice', JSON.stringify(r.json));
+  boot = (await admin.req('GET', '/api/bootstrap')).json;
+  boot.bookingPolicy = { minNoticeHours: 24, text: 'Puedes reprogramar o cancelar con al menos 24 horas de antelación.' };
+  r = await admin.req('POST', '/api/sync', boot);
+  check('admin restaura política 24 h', r.status === 200);
+  boot = (await ana.req('GET', '/api/bootstrap')).json;
+  r = await ana.req('POST', '/api/sync', {
+    baseSyncVersion: boot.syncVersion,
+    bookings: boot.bookings.filter(b => !b.busy).map(b => b.id === 'NL-HELD1' ? { ...b, status: 'cancelada' } : b),
+    notifications: boot.notifications, users: [boot.user],
+  });
+  check('cancelación con antelación suficiente aceptada', r.status === 200 && r.json.bookings.find(b => b.id === 'NL-HELD1').status === 'cancelada');
 
   boot = (await ana.req('GET', '/api/bootstrap')).json;
   const inClosure = { ...booking, id: 'NL-TEST3', date: closureDay, time: '12:00', userId: boot.user.id };
