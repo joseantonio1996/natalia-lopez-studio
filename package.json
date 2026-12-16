@@ -1,0 +1,16 @@
+{
+  "description": "Natalia López Studio — web pública de reservas con backend de gestión de citas, usuarias y productos.",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "main": "server.js",
+  "name": "natalia-lopez-studio",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "start:env": "node --env-file=.env server.js",
+    "test": "node tests/frontend.mjs && node tests/smoke.mjs",
+    "assets": "node scripts/materialize-assets.mjs"
+  },
+  "version": "2.0.0"
+}

@@ -1,0 +1,13 @@
+# El dominio llega desde la variable DOMAIN del archivo .env.
+# Caddy obtiene y renueva el certificado HTTPS automáticamente (Let's Encrypt)
+# siempre que el DNS del dominio apunte a este servidor y los puertos 80/443 estén abiertos.
+{$DOMAIN} {
+	encode gzip
+	reverse_proxy app:3000
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+		-Server
+	}
+}

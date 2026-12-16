@@ -1,0 +1,16 @@
+node_modules/
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+_site/
+# Iconos PNG generados desde public/assets/*.b64 (el repo guarda solo texto)
+public/icon-192.png
+public/icon-512.png
+public/icon-maskable-512.png
+public/apple-touch-icon.png
+*.zip
+.DS_Store
