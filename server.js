@@ -6,7 +6,10 @@
  *   GET  /api/health · GET /api/bootstrap
  *   POST /api/auth/register|login|logout|forgot|reset|password
  *   DELETE /api/auth/account
- *   POST /api/sync   (sincronización de colecciones con reglas por rol)
+ *   POST /api/sync   (sincronización de colecciones con reglas por rol y
+ *                     versionado optimista: baseSyncVersion)
+ *   POST /api/holds  (retención temporal de un hueco, 10 min)
+ *   POST /api/holds/release
  *
  * Persistencia en SQLite (node:sqlite). Las colecciones del frontend se
  * guardan como documentos JSON validados; las contraseñas con scrypt y las
@@ -49,6 +52,11 @@ const smtpConfigured = Boolean(SMTP.host && SMTP.from && (!SMTP.user || SMTP.pas
 const SESSION_DAYS = 30;
 const MAX_BODY = 8 * 1024 * 1024; // imágenes data URL incluidas
 const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
+const HOLD_TTL_MS = Math.max(1000, Number(process.env.HOLD_TTL_MS || 10 * 60 * 1000));
+const DEFAULT_BOOKING_POLICY = {
+  minNoticeHours: 24,
+  text: 'Puedes reprogramar o cancelar tu cita desde «Mis citas» con al menos 24 horas de antelación. Si necesitas un cambio con menos tiempo, contacta con el estudio y lo revisamos contigo.',
+};
 
 // ---------- Base de datos ----------
 fs.mkdirSync(path.dirname(path.resolve(DB_PATH)), { recursive: true });
@@ -89,6 +97,20 @@ db.exec(`
     user_id TEXT NOT NULL,
     expires_at INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS booking_holds (
+    token_hash TEXT PRIMARY KEY,
+    service_id TEXT NOT NULL,
+    extra_ids TEXT NOT NULL,
+    date TEXT NOT NULL,
+    time TEXT NOT NULL,
+    duration INTEGER NOT NULL,
+    total REAL NOT NULL,
+    desde INTEGER NOT NULL DEFAULT 0,
+    user_id TEXT,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_booking_holds_expires ON booking_holds(expires_at);
   CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
   CREATE INDEX IF NOT EXISTS idx_users_telefono ON users(telefono_norm);
 `);
@@ -102,7 +124,9 @@ const str = (v, max = 300) => (v == null ? '' : String(v)).trim().slice(0, max);
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
 const toMin = (t) => { const [h, m] = String(t).split(':').map(Number); return h * 60 + m; };
 const isEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(v || '').trim());
-function httpError(status, message) { const e = new Error(message); e.status = status; return e; }
+function httpError(status, message, code) {
+  const e = new Error(message); e.status = status; if (code) e.code = code; return e;
+}
 const newId = (prefix) => `${prefix}-${crypto.randomBytes(9).toString('base64url')}`;
 
 function validDate(v) {
@@ -160,6 +184,19 @@ function setState(key, value) {
   db.prepare('INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
     .run(key, JSON.stringify(value));
 }
+function syncMeta() {
+  const version = Number(getState('syncVersion', 0));
+  return {
+    syncVersion: Number.isInteger(version) && version >= 0 ? version : 0,
+    syncUpdatedAt: getState('syncUpdatedAt', null),
+  };
+}
+function bumpSyncVersion() {
+  const next = syncMeta().syncVersion + 1;
+  setState('syncVersion', next);
+  setState('syncUpdatedAt', nowIso());
+  return next;
+}
 function loadCollection(table) {
   return db.prepare(`SELECT data FROM ${table}`).all().map((r) => JSON.parse(r.data));
 }
@@ -192,6 +229,7 @@ const catalog = () => ({
   closures: getState('closures', []),
   gallery: getState('gallery', []),
   gallerySettings: getState('gallerySettings', { title: 'Trabajos realizados', autoplay: true, interval: 5 }),
+  bookingPolicy: sanitizeBookingPolicy(getState('bookingPolicy', DEFAULT_BOOKING_POLICY)),
 });
 
 // ---------- Semilla idempotente (tarifa real) ----------
@@ -237,6 +275,9 @@ function seed() {
     closures: [],
     gallery: SEED_GALLERY,
     gallerySettings: { title: 'Trabajos realizados', autoplay: true, interval: 5 },
+    bookingPolicy: DEFAULT_BOOKING_POLICY,
+    syncVersion: 0,
+    syncUpdatedAt: null,
   };
   for (const [key, value] of Object.entries(defaults)) {
     if (!db.prepare('SELECT key FROM state WHERE key = ?').get(key)) setState(key, value);
@@ -266,6 +307,100 @@ function seed() {
 }
 seed();
 
+// ---------- Retenciones temporales de hueco ----------
+function cleanupHolds() {
+  db.prepare('DELETE FROM booking_holds WHERE expires_at <= ?').run(Date.now());
+}
+function holdBusyEntry(row) {
+  return {
+    id: `hold-${String(row.token_hash).slice(0, 16)}`,
+    date: row.date, time: row.time, duration: row.duration,
+    status: 'confirmada', busy: true, hold: true,
+    expiresAt: new Date(row.expires_at).toISOString(),
+  };
+}
+function activeHolds() {
+  cleanupHolds();
+  return db.prepare('SELECT * FROM booking_holds WHERE expires_at > ? ORDER BY date, time')
+    .all(Date.now());
+}
+function holdFromToken(token) {
+  if (!token) return null;
+  cleanupHolds();
+  return db.prepare('SELECT * FROM booking_holds WHERE token_hash = ? AND expires_at > ?')
+    .get(tokenHash(token), Date.now()) || null;
+}
+function checkHoldOverlap(booking, exceptTokenHash = null) {
+  const clash = activeHolds().find((h) => h.token_hash !== exceptTokenHash
+    && overlaps(booking, { date: h.date, time: h.time, duration: h.duration }));
+  if (clash) {
+    throw httpError(409,
+      'Ese hueco está retenido temporalmente mientras otra persona confirma su reserva. Prueba otra hora o vuelve a intentarlo en unos minutos.',
+      'slot-held');
+  }
+}
+function createHold(req, body) {
+  rateLimit(`hold:${clientIp(req)}`, 30);
+  const cat = catalog();
+  const service = cat.services.find((x) => x.id === str(body.serviceId, 80));
+  if (!service || !service.active) throw httpError(400, 'El servicio elegido no está disponible.');
+  const extraIds = Array.isArray(body.extraIds)
+    ? [...new Set(body.extraIds.map((x) => str(x, 80)).filter(Boolean))].slice(0, 30) : [];
+  const extras = extraIds.map((id) => {
+    const extra = cat.extras.find((x) => x.id === id);
+    if (!extra || extra.active === false) throw httpError(400, 'Uno de los complementos elegidos no está disponible.');
+    return extra;
+  });
+  if (!validDate(body.date) || !validTime(body.time)) throw httpError(400, 'Fecha u hora de cita no válida.');
+  const candidate = {
+    date: body.date, time: body.time,
+    duration: service.duration + extras.reduce((sum, e) => sum + e.duration, 0),
+    total: round2(service.price + extras.reduce((sum, e) => sum + e.price, 0)),
+    desde: Boolean(service.desde), status: 'confirmada',
+  };
+  if (bookingStart(candidate).getTime() <= Date.now()) {
+    throw httpError(409, 'No se puede reservar en una fecha u hora pasada.', 'slot-past');
+  }
+  checkSchedule(candidate, cat.avail, cat.closures);
+  const user = currentUser(req);
+  let result;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    cleanupHolds();
+    const active = db.prepare('SELECT COUNT(*) AS n FROM booking_holds WHERE expires_at > ?').get(Date.now()).n;
+    if (active >= 100) throw httpError(429, 'Hay demasiadas reservas en curso. Inténtalo de nuevo en unos minutos.');
+    const bookings = loadCollection('bookings');
+    const clash = bookings.find((b) => b.status !== 'cancelada' && overlaps(candidate, b));
+    if (clash) throw httpError(409, 'Ese hueco acaba de ocuparse. Elige otra hora.', 'slot-taken');
+    checkHoldOverlap(candidate);
+    const token = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = Date.now() + HOLD_TTL_MS;
+    db.prepare(`INSERT INTO booking_holds
+      (token_hash, service_id, extra_ids, date, time, duration, total, desde, user_id, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(tokenHash(token), service.id, JSON.stringify(extraIds), candidate.date, candidate.time,
+        candidate.duration, candidate.total, candidate.desde ? 1 : 0,
+        user ? user.id : null, expiresAt, Date.now());
+    result = {
+      ok: true, holdToken: token,
+      holdBusyId: `hold-${tokenHash(token).slice(0, 16)}`,
+      expiresAt: new Date(expiresAt).toISOString(),
+      date: candidate.date, time: candidate.time,
+      duration: candidate.duration, total: candidate.total, desde: candidate.desde,
+    };
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* noop */ }
+    throw err;
+  }
+  return result;
+}
+function releaseHold(body) {
+  const token = str(body && body.holdToken, 200);
+  if (token) db.prepare('DELETE FROM booking_holds WHERE token_hash = ?').run(tokenHash(token));
+  return { ok: true };
+}
+
 // ---------- Bootstrap según rol ----------
 function busyEntry(b) {
   return { id: `busy-${b.id}`, date: b.date, time: b.time, duration: b.duration, status: 'confirmada', busy: true };
@@ -285,7 +420,12 @@ function bootstrapFor(user) {
     closures: cat.closures,
     gallery: cat.gallery,
     gallerySettings: cat.gallerySettings,
+    bookingPolicy: cat.bookingPolicy,
+    holds: activeHolds().map(holdBusyEntry),
+    // Capacidad segura para la interfaz: solo un booleano, sin datos SMTP.
+    reminderEmailConfigured: smtpConfigured,
     smtpConfigured,
+    ...syncMeta(),
   };
   if (!user) {
     return { ...base, bookings: bookings.filter(isFutureBusy).map(busyEntry), users: [], reminders: [], notifications: [] };
@@ -347,6 +487,15 @@ function durationField(v, name, max = 720) {
   if (!Number.isFinite(n) || n < 1 || n > max) throw httpError(400, `Duración no válida en «${name}».`);
   return n;
 }
+function sanitizeBookingPolicy(v) {
+  const fallback = DEFAULT_BOOKING_POLICY;
+  if (!isObj(v)) return { ...fallback };
+  const hours = Math.round(Number(v.minNoticeHours));
+  return {
+    minNoticeHours: Number.isFinite(hours) ? Math.min(720, Math.max(0, hours)) : fallback.minNoticeHours,
+    text: str(v.text, 1000) || fallback.text,
+  };
+}
 function sanitizeServices(v) {
   const items = checkArray(v, 'services', 500).map((s) => {
     if (!isObj(s)) throw httpError(400, 'Servicio no válido.');
@@ -358,6 +507,7 @@ function sanitizeServices(v) {
       price: priceField(s.price, name), desde: Boolean(s.desde),
       duration: durationField(s.duration, name), active: s.active !== false,
       desc: str(s.desc, 2000), image: validImage(s.image),
+      tag: str(s.tag, 48),
     };
   });
   checkUniqueIds(items, 'services');
@@ -758,6 +908,7 @@ async function processReminders() {
       const fresh = loadCollection('reminders').map((r) => (patches.has(r.id)
         && ['programado', 'pendiente'].includes(r.estado) ? { ...r, ...patches.get(r.id) } : r));
       saveCollection('reminders', fresh);
+      bumpSyncVersion();
     }
   } catch (err) {
     console.error('[recordatorios]', err);
@@ -821,7 +972,7 @@ function requireUser(req) {
 }
 
 // ---------- Sincronización (POST /api/sync) ----------
-const CATALOG_KEYS = ['services', 'extras', 'avail', 'closures', 'gallery', 'gallerySettings'];
+const CATALOG_KEYS = ['services', 'extras', 'avail', 'closures', 'gallery', 'gallerySettings', 'bookingPolicy'];
 const sanitizeCatalogKey = {
   services: sanitizeServices,
   extras: sanitizeExtras,
@@ -829,6 +980,7 @@ const sanitizeCatalogKey = {
   closures: sanitizeClosures,
   gallery: sanitizeGallery,
   gallerySettings: sanitizeGallerySettings,
+  bookingPolicy: sanitizeBookingPolicy,
 };
 
 function syncAdmin(admin, body) {
@@ -908,6 +1060,7 @@ function syncAdmin(admin, body) {
       if (b.status === 'confirmada' && bookingChanged(b, prevBookingsById.get(b.id))) {
         checkSchedule(b, nextCat.avail, nextCat.closures);
         checkOverlap(b, nextBookings);
+        checkHoldOverlap(b);
       }
     }
     const nextIds = new Set(nextBookings.map((b) => b.id));
@@ -984,6 +1137,8 @@ function syncClient(user, body) {
   const prevById = new Map(allBookings.map((b) => [b.id, b]));
   let deletedOwn = [];
   let ownNext = null;
+  const holdToken = str(body.holdToken, 200);
+  const activeHold = holdToken ? holdFromToken(holdToken) : null;
   if (body.bookings !== undefined) {
     const servicesById = new Map(cat.services.map((s) => [s.id, s]));
     const extrasById = new Map(cat.extras.map((s) => [s.id, s]));
@@ -1034,6 +1189,36 @@ function syncClient(user, body) {
       };
     });
     checkUniqueIds(ownNext, 'bookings');
+    // Política de cambios: reprogramar/cancelar/eliminar (o cambiar el
+    // tratamiento) exige la antelación configurada por administración.
+    const policy = cat.bookingPolicy;
+    const nextById = new Map(ownNext.map((b) => [b.id, b]));
+    for (const prev of allBookings.filter((b) => b.userId === user.id)) {
+      if (prev.status !== 'confirmada') continue;
+      const next = nextById.get(prev.id);
+      const changed = !next || next.status !== 'confirmada'
+        || next.date !== prev.date || next.time !== prev.time
+        || next.serviceId !== prev.serviceId
+        || canonical(next.extraIds) !== canonical(prev.extraIds);
+      if (!changed) continue;
+      const msLeft = bookingStart(prev).getTime() - Date.now();
+      if (msLeft > 0 && msLeft < policy.minNoticeHours * 3600000) {
+        throw httpError(409,
+          `Tu cita está dentro del plazo de cambios del estudio (${policy.minNoticeHours} h de antelación). Contacta con el estudio para revisar el cambio.`,
+          'policy-notice');
+      }
+    }
+    if (activeHold) {
+      const matches = ownNext.some((b) => b.status === 'confirmada'
+        && b.serviceId === activeHold.service_id
+        && canonical(b.extraIds) === canonical(JSON.parse(activeHold.extra_ids || '[]'))
+        && b.date === activeHold.date && b.time === activeHold.time);
+      if (!matches) {
+        throw httpError(409,
+          'La retención temporal no coincide con la reserva que intentas confirmar. Vuelve a elegir fecha y hora.',
+          'hold-mismatch');
+      }
+    }
     const others = allBookings.filter((b) => b.userId !== user.id);
     for (const b of ownNext) {
       const prev = prevById.get(b.id);
@@ -1046,10 +1231,14 @@ function syncClient(user, body) {
       }
       checkSchedule(b, cat.avail, cat.closures);
       checkOverlap(b, [...others, ...ownNext]);
+      checkHoldOverlap(b, activeHold ? activeHold.token_hash : null);
     }
     const nextIds = new Set(ownNext.map((b) => b.id));
     deletedOwn = allBookings.filter((b) => b.userId === user.id && !nextIds.has(b.id));
     saveCollection('bookings', [...others, ...ownNext]);
+    if (activeHold) {
+      db.prepare('DELETE FROM booking_holds WHERE token_hash = ?').run(activeHold.token_hash);
+    }
   }
 
   // --- Notificaciones propias (aviso de llegada tarde) ---
@@ -1102,10 +1291,31 @@ function syncClient(user, body) {
 
 function handleSync(user, body) {
   if (!isObj(body)) throw httpError(400, 'Datos no válidos.');
+  const rawBase = body.baseSyncVersion !== undefined ? body.baseSyncVersion : body.syncVersion;
+  const hasBase = rawBase !== undefined && rawBase !== null && rawBase !== '';
+  const baseVersion = hasBase ? Number(rawBase) : null;
+  if (user.role === 'admin' && (!hasBase || !Number.isInteger(baseVersion) || baseVersion < 0)) {
+    throw httpError(409,
+      'Falta la versión de sincronización del backoffice. Recarga los datos antes de guardar.',
+      'sync-conflict');
+  }
+  if (hasBase && (!Number.isInteger(baseVersion) || baseVersion < 0)) {
+    throw httpError(400, 'Versión de sincronización no válida.');
+  }
   db.exec('BEGIN IMMEDIATE');
   try {
+    const current = syncMeta();
+    if (hasBase && baseVersion !== current.syncVersion) {
+      const err = httpError(409,
+        'Otra sesión ha guardado cambios desde que abriste esta pantalla. No hemos sobrescrito nada: recarga los datos, revisa el cambio y vuelve a aplicarlo si sigue haciendo falta.',
+        'sync-conflict');
+      err.syncVersion = current.syncVersion;
+      err.syncUpdatedAt = current.syncUpdatedAt;
+      throw err;
+    }
     if (user.role === 'admin') syncAdmin(user, body);
     else syncClient(user, body);
+    bumpSyncVersion();
     db.exec('COMMIT');
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch { /* sin transacción activa */ }
@@ -1157,6 +1367,7 @@ function handleRegister(req, res, body) {
       saveCollection('bookings', nextBookings);
       regenerateReminders(linked);
     }
+    bumpSyncVersion();
     db.exec('COMMIT');
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch { /* noop */ }
@@ -1259,6 +1470,7 @@ function handleDeleteAccount(req, res, user, body) {
     saveCollection('notifications', loadCollection('notifications').filter((n) => n.userId !== user.id));
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
     db.prepare('DELETE FROM reset_tokens WHERE user_id = ?').run(user.id);
+    bumpSyncVersion();
     db.exec('COMMIT');
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch { /* noop */ }
@@ -1347,6 +1559,12 @@ async function handleApi(req, res, url) {
     const r = handleDeleteAccount(req, res, requireUser(req), body);
     return sendJson(res, r.status, r.data);
   }
+  if (p === '/api/holds' && method === 'POST') {
+    return sendJson(res, 201, createHold(req, body));
+  }
+  if (p === '/api/holds/release' && method === 'POST') {
+    return sendJson(res, 200, releaseHold(body));
+  }
   if (p === '/api/sync' && method === 'POST') {
     return sendJson(res, 200, handleSync(requireUser(req), body));
   }
@@ -1423,7 +1641,11 @@ const server = http.createServer(async (req, res) => {
     const status = err.status || 500;
     if (status >= 500) console.error('[error]', err);
     if (!res.headersSent) {
-      sendJson(res, status, { error: status >= 500 ? 'Ha ocurrido un error. Inténtalo de nuevo.' : err.message });
+      const payload = { error: status >= 500 ? 'Ha ocurrido un error. Inténtalo de nuevo.' : err.message };
+      if (err.code) payload.code = err.code;
+      if (err.syncVersion !== undefined) payload.syncVersion = err.syncVersion;
+      if (err.syncUpdatedAt !== undefined) payload.syncUpdatedAt = err.syncUpdatedAt;
+      sendJson(res, status, payload);
     } else res.end();
   }
 });
@@ -1433,6 +1655,7 @@ setInterval(() => {
   try {
     db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(nowSec());
     db.prepare('DELETE FROM reset_tokens WHERE expires_at <= ?').run(nowSec());
+    cleanupHolds();
   } catch { /* noop */ }
 }, 3600 * 1000).unref();
 

@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node server.js",
     "start:env": "node --env-file=.env server.js",
-    "test": "node tests/frontend.mjs && node tests/smoke.mjs",
+    "test": "node tests/frontend.mjs && node tests/smoke.mjs && node tests/prioridades.mjs",
     "assets": "node scripts/materialize-assets.mjs"
   },
   "version": "2.0.0"

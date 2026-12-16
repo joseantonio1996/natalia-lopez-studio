@@ -26,17 +26,35 @@ El mismo frontend funciona en dos modos, detectados automáticamente al abrir:
   adecuado (tras reservar o en Mis citas), ventana nativa en Android cuando el
   navegador la ofrece y guía de tres toques en iPhone (Apple no permite
   automatizarla). Sin Google Play ni App Store.
-- **Cuentas**: registro obligatorio para reservar (nombre, teléfono, correo y
-  contraseña), inicio/cierre de sesión, perfil, cambio y recuperación de
-  contraseña (enlace por correo si hay SMTP), borrado de cuenta. Cada clienta
-  solo ve sus citas; el importe cobrado nunca se le muestra.
-- **Reservas**: disponibilidad calculada en servidor (horario editable,
-  duración con complementos, cierres por vacaciones/festivos de un día o un
-  rango), sin solapes, reprogramar/cancelar/eliminar, asignación manual desde
-  la Agenda, añadir a Google Calendar / Outlook / `.ics`.
+- **Cuentas**: la visitante puede elegir tratamiento, complementos, fecha y
+  hora sin cuenta; solo al confirmar se le pide registrarse o iniciar sesión
+  (nombre, teléfono, correo y contraseña), conservando su selección. Inicio/
+  cierre de sesión, perfil, cambio y recuperación de contraseña (enlace por
+  correo solo si hay SMTP configurado) y borrado de cuenta. Cada clienta solo
+  ve sus citas; el importe cobrado nunca se le muestra. No se afirma que el
+  correo esté verificado.
+- **Reservas y retención de hueco**: disponibilidad calculada en servidor
+  (horario editable, duración con complementos, cierres por vacaciones/
+  festivos de un día o un rango), sin solapes. Al pasar a confirmación, el
+  backend retiene el hueco durante 10 minutos (`POST /api/holds`) mientras la
+  clienta se identifica y confirma; otra reserva o la Agenda no pueden
+  ocuparlo. La retención caduca sola, se libera al abandonar/cerrar y se
+  consume al confirmar. En la demo de Pages la retención es solo local en esa
+  pestaña y se indica así, sin prometer bloqueo compartido. Reprogramar/
+  cancelar/eliminar, asignación manual desde la Agenda y añadir a Google
+  Calendar / Outlook / `.ics`.
+- **Política de cambios**: en Horario, administración edita la antelación
+  mínima (24 h por defecto) y el texto que ve la clienta antes de reprogramar
+  o cancelar. Dentro del plazo, la web y el servidor impiden el cambio en
+  línea y piden contactar con el estudio. No hay penalización económica
+  automática.
 - **Recordatorios**: se programan internamente 24 h, 12 h y 1 h antes; a la
   clienta solo se le pide permiso («Quiero recibir recordatorios de mis
-  citas»), sin indicarle la frecuencia. Bandeja persistente con estados
+  citas»), sin indicarle la frecuencia. A la clienta solo se le nombra el
+  correo electrónico cuando el servidor confirma que SMTP está configurado
+  (`reminderEmailConfigured`, un booleano sin datos del proveedor); si no,
+  se le dice con honestidad que el envío por correo aún no está activo.
+  Bandeja persistente con estados
   honestos: `programado`, `pendiente` (sin SMTP), `enviado`, `error`,
   `sin-proveedor` (teléfono sin proveedor SMS/WhatsApp contratado),
   `cancelado`. Envío real por **SMTP** configurable por variables de entorno.
@@ -49,7 +67,14 @@ El mismo frontend funciona en dos modos, detectados automáticamente al abrir:
   Complementos y Horario/cierres. CRUD de servicios/complementos con imagen
   subida (se guarda en el servidor) o enlazada por URL; galería con orden,
   visibilidad y enlace a servicio; usuarias con roles y protección del último
-  administrador.
+  administrador. Cada servicio puede llevar una etiqueta breve opcional
+  editable (p. ej. «mantenimiento»), visible con discreción en su tarjeta y
+  al reservar; no se siembra ninguna afirmación sanitaria.
+- **Concurrencia del backoffice**: cada guardado lleva la versión de
+  sincronización que la pantalla conocía (`baseSyncVersion`). Si otra sesión
+  guardó antes, el servidor responde `409 sync-conflict` y no sobrescribe
+  nada; el panel muestra la última sincronización y ofrece recargar y
+  revisar antes de volver a aplicar el cambio.
 - **Estadísticas**: importe cobrado por reserva asignable solo por
   administración (al completar, editable; `0,00 €` = cortesía; sin asignar =
   pendiente, no suma), volumen de reservas, ventas, conversión, ingresos,
@@ -165,7 +190,7 @@ public/
   sw.js                    Service worker (solo carcasa, nunca API)
   assets/*.png.b64         Iconos PWA en base64 (repo 100% texto, sin binarios)
 scripts/materialize-assets.mjs  Decodifica los iconos a PNG (Pages/local)
-tests/                     Pruebas de frontend y de integración HTTP/API
+tests/                     Frontend, integración HTTP/API y mejoras prioritarias
 docs/textos-legales-plantillas.md  Plantillas legales a revisar
 .github/workflows/pages.yml     Publicación de la demo en GitHub Pages
 Dockerfile · docker-compose.yml · Caddyfile · .env.example
@@ -194,6 +219,10 @@ Pages sí los materializa porque Pages solo sirve archivos estáticos.
 - Sin pagos en línea; el importe cobrado se registra a mano en Estadísticas.
 - Sin verificación de correo al registrarse.
 - La sincronización frontend↔servidor es por colecciones validadas en
-  servidor (modelo de estado de la web); el servidor rechaza solapes, cierres
-  y cambios no autorizados, pero dos administradoras editando a la vez se
-  pisan el último guardado.
+  servidor (modelo de estado de la web) con versionado optimista: el
+  servidor rechaza solapes, cierres, cambios no autorizados y guardados
+  basados en una versión antigua. Si hay conflicto, hay que recargar y
+  revisar; no hay fusión automática de ediciones simultáneas.
+- La retención de hueco dura 10 minutos y depende de completar la
+  identificación/confirmación en ese plazo; si caduca, se comprueba de nuevo
+  la disponibilidad y puede que haya que elegir otra hora.
