@@ -1554,6 +1554,39 @@ html.motion .gal-dot i{transition:all .45s var(--ease-lux)}
   html.motion .rv-right.rv-focus{transform:translateY(18px) scale(.988)}
   html.motion .rv.is-in{transform:none;filter:none}
 }
+/* Escritorio: la pantalla es grande y la rueda rápida, así que
+   el gesto se amplía para que se perciba — recorrido más largo,
+   laterales de verdad, rack focus más profundo y parallax con
+   más aire. En móvil todo queda como estaba. */
+@media(min-width:768px){
+  html.motion .rv{transform:translateY(44px) scale(.994);
+    transition-duration:1.05s,1.05s,1.15s,.35s,.35s}
+  html.motion .comp.rv{transition-duration:1.05s,1.05s,1.15s,.35s,.35s,.3s}
+  html.motion .rv-left{transform:translateX(-56px)}
+  html.motion .rv-right{transform:translateX(56px)}
+  html.motion .rv-focus{filter:blur(9px) saturate(.8);transform:translateY(30px) scale(.978)}
+  html.motion .rv-right.rv-focus{transform:translateX(48px) scale(.982)}
+  html.motion .rv.is-in{transform:none;filter:none}
+  html.motion .svc.rv:not(.is-in) .svc-art>svg,
+  html.motion .svc.rv:not(.is-in) .svc-art>.svc-img{filter:blur(8px) saturate(.72);transform:scale(1.1)}
+  html.motion .gal-slide>img,html.motion .gal-slide>svg{transform:translateY(var(--gal-py,0px)) scale(1.11)}
+  html.motion .gal-slide.is-active:hover>img{transform:translateY(var(--gal-py,0px)) scale(1.135)}
+  html.motion .gal-slide:not(.is-active)>img,
+  html.motion .gal-slide:not(.is-active)>svg{filter:blur(4px) saturate(.82)}
+  html.motion .hero::before{will-change:transform}
+  html.motion .hero.hero-done .hero-logo{transform:translateY(calc(var(--hero-out,0)*-.18px));opacity:calc(1 - var(--hero-out,0)*.0015)}
+  html.motion .hero.hero-done h1{transform:translateY(calc(var(--hero-out,0)*-.11px));opacity:calc(1 - var(--hero-out,0)*.001)}
+  html.motion .hero.hero-done .lead{transform:translateY(calc(var(--hero-out,0)*-.06px));opacity:calc(1 - var(--hero-out,0)*.0007)}
+  html.motion .hero.hero-done .hero-cta{transform:translateY(calc(var(--hero-out,0)*-.04px));opacity:calc(1 - var(--hero-out,0)*.0005)}
+  html.motion .hero.hero-done .hero-meta{transform:translateY(calc(var(--hero-out,0)*-.02px));opacity:calc(1 - var(--hero-out,0)*.0004)}
+  html.motion .mosaic .cell:nth-child(1){--mf:.85}
+  html.motion .mosaic .cell:nth-child(2){--mf:-.62}
+  html.motion .mosaic .cell:nth-child(3){--mf:.45}
+  html.motion section.block::before{width:min(840px,82%)}
+  html.motion section.block::after{width:min(980px,94%);height:200px;
+    background:radial-gradient(58% 100% at 50% 0%,rgba(197,160,89,.2),rgba(197,160,89,0) 72%)}
+  #luxProgress{height:3px}
+}
 @media (prefers-reduced-motion:reduce){
   html.motion .rv{opacity:1!important;transform:none!important;filter:none!important}
   html.motion .gal-slide>img,html.motion .gal-slide>svg{transform:none;filter:none}
@@ -8491,24 +8524,70 @@ document.addEventListener('visibilitychange',function(){
     ['.account-head','',0]
   ];
 
-  /* Reversible: al salir de la banda central el elemento se
-     retira con la misma transición con la que entró. */
+  /* Reversible: al salir de la banda el elemento se retira con
+     la misma transición con la que entró. La banda es casi toda
+     la pantalla: con -9% arriba y abajo, en escritorio quedaban
+     elementos ya visibles (p. ej. los filtros al borde inferior)
+     sin revelar, y con la rueda rápida la aparición llegaba
+     tarde y apenas se percibía. */
   var io=new IntersectionObserver(function(entries){
     entries.forEach(function(en){
       en.target.classList.toggle('is-in',en.isIntersecting);
     });
-  },{rootMargin:'-9% 0px -9% 0px',threshold:0});
+    requestTick();
+  },{rootMargin:'-3% 0px -6% 0px',threshold:0});
   var seamIo=new IntersectionObserver(function(entries){
     entries.forEach(function(en){
       en.target.classList.toggle('seam-in',en.isIntersecting);
     });
-  },{rootMargin:'-4% 0px -55% 0px',threshold:0});
+    requestTick();
+  },{rootMargin:'-2% 0px -45% 0px',threshold:0});
+
+  /* Altura útil para decidir qué está «en pantalla». En marcos de
+     previsualización de escritorio el iframe puede medir toda la
+     página: con esa altura, todo parecía visible al cargar, se
+     marcaba asentado y ninguna aparición llegaba a verse al
+     desplazar el marco. El observador sí tiene en cuenta el
+     recorte del marco, así que basta con no adelantarse a él. */
+  function viewH(){
+    var h=window.innerHeight||document.documentElement.clientHeight||800;
+    return Math.min(h,1200);
+  }
+
+  /* Red de seguridad: si por lo que sea el observador no revela
+     algo que está en pantalla (contenedor con scroll propio,
+     marco de previsualización, captura de página completa), se
+     revela igualmente. Nada queda invisible esperando un evento
+     que no llega. */
+  var safetyTimer=0;
+  function armSafety(){
+    if(safetyTimer) window.clearTimeout(safetyTimer);
+    safetyTimer=window.setTimeout(function(){
+      safetyTimer=0;
+      var vh=viewH();
+      Array.prototype.forEach.call(app.querySelectorAll('.rv:not(.is-in)'),function(el){
+        var r=el.getBoundingClientRect();
+        if(r.top<vh*0.97&&r.bottom>vh*0.03&&r.height>0) el.classList.add('is-in');
+      });
+      Array.prototype.forEach.call(app.querySelectorAll('section.block:not(.seam-in)'),function(sec){
+        var r=sec.getBoundingClientRect();
+        if(r.top<vh*0.55&&r.bottom>0) sec.classList.add('seam-in');
+      });
+    },1400);
+  }
 
   function scan(){
     var publicView=(state.view!=='admin');
     progress.classList.toggle('on',publicView&&state.view==='home');
     if(!publicView) return;
-    var vh=window.innerHeight||document.documentElement.clientHeight;
+    var vh=viewH();
+    /* Cerca del principio (carga inicial o vista recién abierta)
+       lo que ya está en pantalla entra animado: el observador lo
+       revela en el siguiente fotograma y la transición se ve.
+       Antes se marcaba asentado de inmediato y en escritorio no
+       se percibía ninguna aparición. Con scroll profundo (filtrar
+       la carta) sí aparece asentado, sin salto ni espera. */
+    var animateIn=(window.scrollY||window.pageYOffset||0)<vh*0.6;
     GROUPS.forEach(function(g){
       var els=app.querySelectorAll(g[0]);
       Array.prototype.forEach.call(els,function(el,i){
@@ -8516,13 +8595,12 @@ document.addEventListener('visibilitychange',function(){
         el.classList.add('rv');
         if(g[1]) g[1].split(' ').forEach(function(c){ el.classList.add(c); });
         if(g[2]) el.style.setProperty('--rv-d',(Math.min(i%6,5)*g[2])+'ms');
-        /* Lo que ya está en pantalla (carga inicial, filtrar la
-           carta) aparece asentado, sin salto ni espera. */
         var r=el.getBoundingClientRect();
-        if(r.top<vh*0.91&&r.bottom>vh*0.09) el.classList.add('is-in');
+        if(!animateIn&&r.top<vh*0.94&&r.bottom>vh*0.03) el.classList.add('is-in');
         io.observe(el);
       });
     });
+    armSafety();
     Array.prototype.forEach.call(app.querySelectorAll('section.block'),function(sec){
       if(sec.dataset.luxSeam) return;
       sec.dataset.luxSeam='1';
@@ -8533,7 +8611,7 @@ document.addEventListener('visibilitychange',function(){
       hero.dataset.luxHero='1';
       /* Tras la entrada escalonada, el logo y el titular quedan
          libres para el parallax de despedida. */
-      window.setTimeout(function(){ hero.classList.add('hero-done'); },1500);
+      window.setTimeout(function(){ hero.classList.add('hero-done'); },1100);
     }
     requestTick();
   }
@@ -8546,23 +8624,27 @@ document.addEventListener('visibilitychange',function(){
   function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
   function measure(){
     var y=window.scrollY||window.pageYOffset||0;
-    var vh=window.innerHeight||document.documentElement.clientHeight;
+    var vh=viewH();
     var doc=document.documentElement;
     var max=Math.max(1,doc.scrollHeight-vh);
+    /* En escritorio el parallax lleva más recorrido: con los
+       valores de móvil (arcos 48px, galería ±13px) en una
+       pantalla grande apenas se notaba. */
+    var desk=(window.innerWidth||0)>=768;
     tgt.prog=clamp(y/max,0,1);
-    tgt.heroPy=clamp(y*0.16,0,48);
-    tgt.heroOut=clamp(y,0,420);
+    tgt.heroPy=clamp(y*(desk?0.24:0.16),0,desk?88:48);
+    tgt.heroOut=clamp(y,0,desk?560:420);
     var gal=app.querySelector('.gal-carousel');
     if(gal){
       var gr=gal.getBoundingClientRect();
       var gp=clamp((vh-gr.top)/(vh+gr.height),0,1);
-      tgt.galPy=(gp-0.5)*-26;
+      tgt.galPy=(gp-0.5)*(desk?-46:-26);
     }
     var mos=app.querySelector('.mosaic');
     if(mos){
       var mr=mos.getBoundingClientRect();
       var mp=clamp((vh-mr.top)/(vh+mr.height),0,1);
-      tgt.mosPy=(mp-0.5)*30;
+      tgt.mosPy=(mp-0.5)*(desk?46:30);
     }
     if(header) header.classList.toggle('is-scrolled',y>24);
   }
@@ -8580,9 +8662,10 @@ document.addEventListener('visibilitychange',function(){
   }
   function tick(){
     var moving=false;
+    var ease=(window.innerWidth||0)>=768?0.115:0.085;
     ['heroPy','heroOut','galPy','mosPy','prog'].forEach(function(k){
       var d=tgt[k]-cur[k];
-      if(Math.abs(d)>0.02){ cur[k]+=d*0.085; moving=true; }
+      if(Math.abs(d)>0.02){ cur[k]+=d*ease; moving=true; }
       else cur[k]=tgt[k];
     });
     apply();
@@ -8591,10 +8674,32 @@ document.addEventListener('visibilitychange',function(){
   }
   function requestTick(){
     measure();
+    armSafety();
     if(!ticking){ ticking=true; window.requestAnimationFrame(tick); }
   }
+  /* El scroll no siempre es el de window: en marcos de
+     previsualización puede desplazar un contenedor interno o el
+     documento padre, y entonces el listener de window nunca
+     llega. Se escucha también en captura sobre el documento, la
+     rueda y el gesto táctil, y el observador de arriba vuelve a
+     medir cada vez que algo entra o sale de la banda. */
   window.addEventListener('scroll',requestTick,{passive:true});
-  window.addEventListener('resize',requestTick,{passive:true});
+  document.addEventListener('scroll',requestTick,{passive:true,capture:true});
+  window.addEventListener('wheel',requestTick,{passive:true});
+  window.addEventListener('touchmove',requestTick,{passive:true});
+  if(window.visualViewport){
+    window.visualViewport.addEventListener('scroll',requestTick,{passive:true});
+    window.visualViewport.addEventListener('resize',requestTick,{passive:true});
+  }
+  var resizeQueued=false;
+  function onResize(){
+    requestTick();
+    if(resizeQueued) return;
+    resizeQueued=true;
+    window.requestAnimationFrame(function(){ resizeQueued=false; scan(); });
+  }
+  window.addEventListener('resize',onResize,{passive:true});
+  window.addEventListener('orientationchange',onResize,{passive:true});
 
   /* La SPA re-renderiza #app al navegar o filtrar: se vuelve a
      escanear (sin observar clases, para no entrar en bucle). */
