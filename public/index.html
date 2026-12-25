@@ -1141,13 +1141,16 @@ nav.main button:hover::after,nav.main button.active::after{transform:scaleX(1)}
   .overlay.closing .modal{animation:sheetOut .34s cubic-bezier(.5,.05,.75,.4) both}
   .overlay.closing .modal.drag-exit{animation:none}
   .overlay.no-anim,.overlay.no-anim .modal{animation:none}
-  /* Asa de arrastre */
-  .modal::before{content:'';position:absolute;top:9px;left:50%;transform:translateX(-50%);
-    width:44px;height:5px;border-radius:999px;background:#D8C9A3;z-index:5;pointer-events:none}
-  .modal-head{padding:25px 20px 14px;touch-action:none;cursor:grab;
+  /* Asa de arrastre: zona amplia (asa + cabecera completa) con
+     touch-action:none también en los hijos, para que Android no
+     robe el gesto como scroll antes de que llegue el pointermove */
+  .modal::before{content:'';position:absolute;top:10px;left:50%;transform:translateX(-50%);
+    width:52px;height:6px;border-radius:999px;background:#D8C9A3;z-index:5;pointer-events:none}
+  .modal-head{padding:28px 20px 14px;cursor:grab;
     user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
+  .modal-head,.modal-head *{touch-action:none}
   .modal-head:active{cursor:grabbing}
-  .modal.is-dragging{will-change:transform}
+  .modal.is-dragging{will-change:transform;user-select:none;-webkit-user-select:none}
   .modal-head h2{font-size:27px}
   .x-btn{width:44px;height:44px;min-height:44px;font-size:18px}
   /* Progreso: etiquetas cortas visibles, paso actual claro */
@@ -7323,15 +7326,23 @@ function closeModal(force){
   },reduced?0:(window.innerWidth<=767?340:240));
   afterClose();
 }
-/* Arrastre hacia abajo desde el asa/cabecera (y desde el cuerpo de las
-   hojas de confirmación, que no tienen cabecera). Sigue al dedo; si no
-   supera el umbral ni lleva velocidad, vuelve a su sitio. El scroll
-   interno no se toca: la cabecera tiene touch-action:none y el cuerpo
-   central conserva su pan-y. */
+/* Arrastre hacia abajo para cerrar la hoja (móvil), rehecho.
+   Causa del fallo anterior: el guard que excluía elementos
+   interactivos buscaba [data-action] hacia arriba y siempre
+   encontraba el overlay (data-action="overlay"), así que el
+   arrastre no empezaba nunca, en ningún navegador.
+   Zonas: asa + cabecera completa (touch-action:none, la hoja
+   sigue al dedo 1:1 desde el primer píxel) y el cuerpo cuando
+   está arriba del todo y el gesto baja (sin robar el scroll
+   interno: si el contenido puede bajar o el gesto sube, se
+   abandona y manda el scroll). Cierra con ~70px o con impulso;
+   si no llega, vuelve a su sitio. La X y el pie quedan fuera. */
 (function initSheetDrag(){
   var drag=null;
-  /* Desplazamiento vertical actual de la hoja, venga de la animación
-     de entrada o de un retorno (snap-back) aún en curso */
+  var mq=window.matchMedia?window.matchMedia('(max-width:767px)'):null;
+  function isMobile(){ return mq?mq.matches:window.innerWidth<=767; }
+  /* Desplazamiento vertical actual de la hoja, venga de la
+     animación de entrada o de un retorno aún en curso */
   function currentTy(el){
     var t=window.getComputedStyle(el).transform;
     if(!t||t==='none') return 0;
@@ -7341,80 +7352,140 @@ function closeModal(force){
     if(m) return parseFloat(m[1].split(',')[5])||0;
     return 0;
   }
-  document.addEventListener('pointerdown',function(ev){
-    if(window.innerWidth>767||ev.button>0||drag) return;
-    if(!ev.target.closest) return;
-    var zone=ev.target.closest('.modal-head')||ev.target.closest('.modal-body.center-body');
-    if(!zone) return;
-    if(ev.target.closest('button,a,input,select,textarea,label,[data-action]')) return;
-    var modal=ev.target.closest('.modal');
-    var overlay=ev.target.closest('.overlay');
-    if(!modal||!overlay||overlay.classList.contains('closing')) return;
-    window.clearTimeout(modal._snapTimer);
-    var baseY=Math.max(0,currentTy(modal));
-    drag={modal:modal,overlay:overlay,startY:ev.clientY,baseY:baseY,ty:baseY,
-          dy:0,moved:false,id:ev.pointerId,
-          samples:[{y:ev.clientY,t:Date.now()}]};
+  /* Tras un arrastre real, el click de soltar no debe activar
+     nada (ni la tarjeta desde la que se empezó a arrastrar) */
+  function suppressNextClick(){
+    var timer=window.setTimeout(cleanup,400);
+    function cleanup(){
+      document.removeEventListener('click',kill,true);
+      window.clearTimeout(timer);
+    }
+    function kill(ev){ ev.stopPropagation(); ev.preventDefault(); cleanup(); }
+    document.addEventListener('click',kill,true);
+  }
+  /* Solo mientras dura el gesto: que Android no lo convierta
+     en scroll ni en pull-to-refresh una vez que es de cierre */
+  function onTouchMove(ev){
+    if(!drag) return;
+    if(drag.engaged||(drag.fromBody&&drag.dy>4&&drag.bodyEl&&drag.bodyEl.scrollTop<=0)){
+      if(ev.cancelable) ev.preventDefault();
+    }
+  }
+  function endTracking(){
+    document.removeEventListener('touchmove',onTouchMove);
+    drag=null;
+  }
+  function engage(d){
+    d.engaged=true;
+    d.baseY=Math.max(0,currentTy(d.modal));
+    d.startY=d.lastY; /* 1:1 desde aquí, sin salto al enganchar */
+    d.dy=0; d.ty=d.baseY;
     /* La animación de entrada manda sobre el transform en línea
-       mientras corre: se retira y la hoja queda donde se ve, para
-       que a partir de aquí la mueva el dedo y nada más */
-    modal.style.animation='none';
-    overlay.style.animation='none';
-    modal.style.transition='none';
-    overlay.style.transition='none';
-    if(baseY>0) modal.style.transform='translateY('+baseY+'px)';
-    /* Capturar el puntero: el arrastre sigue recibiendo eventos
-       aunque el dedo pase sobre el cuerpo o el pie, sin que el
-       scroll interno se lo robe ni el click final active nada */
-    try{ zone.setPointerCapture(ev.pointerId); }catch(e){}
+       mientras corre: se retira y la hoja queda donde se ve */
+    d.modal.style.animation='none';
+    d.overlay.style.animation='none';
+    d.modal.style.transition='none';
+    d.overlay.style.transition='none';
+    d.modal.classList.add('is-dragging');
+    if(d.baseY>0) d.modal.style.transform='translateY('+d.baseY+'px)';
+    /* Capturar el puntero solo al enganchar: antes, capturar en
+       el cuerpo desviaría el click y las tarjetas no se podrían
+       tocar. Enganchado, el arrastre sigue aunque el dedo pase
+       sobre el cuerpo o el pie. */
+    try{ d.zone.setPointerCapture(d.id); }catch(e){}
+  }
+  document.addEventListener('pointerdown',function(ev){
+    if(drag||!isMobile()||ev.button>0||ev.isPrimary===false) return;
+    var t=ev.target;
+    if(!t||!t.closest) return;
+    var modal=t.closest('#modalRoot .modal');
+    if(!modal) return;
+    var overlay=modal.closest('.overlay');
+    if(!overlay||overlay.classList.contains('closing')) return;
+    if(t.closest('.modal-foot')) return;
+    if(t.closest('input,select,textarea,label,[contenteditable]')) return;
+    var head=t.closest('.modal-head');
+    var bodyEl=t.closest('.modal-body');
+    if(!head&&!bodyEl) return;
+    /* En la cabecera, la X (y cualquier botón o enlace) queda
+       fuera del gesto. Ojo: no buscar [data-action] hacia arriba,
+       porque el overlay lo lleva y bloquearía todo el arrastre.
+       En el cuerpo sí se puede empezar sobre una tarjeta: solo
+       se engancha si el gesto baja desde arriba del todo, y el
+       toque sin arrastre sigue seleccionando como siempre. */
+    if(head&&t.closest('button,a')) return;
+    window.clearTimeout(modal._snapTimer);
+    drag={id:ev.pointerId,modal:modal,overlay:overlay,
+          zone:head||bodyEl,fromBody:!head,bodyEl:bodyEl,
+          startX:ev.clientX,startY:ev.clientY,
+          lastX:ev.clientX,lastY:ev.clientY,
+          baseY:0,ty:0,dy:0,engaged:false,
+          samples:[{y:ev.clientY,t:ev.timeStamp||Date.now()}]};
+    document.addEventListener('touchmove',onTouchMove,{passive:false});
+    if(head) engage(drag);
   });
   document.addEventListener('pointermove',function(ev){
     if(!drag||ev.pointerId!==drag.id) return;
-    var now=Date.now();
-    drag.samples.push({y:ev.clientY,t:now});
-    while(drag.samples.length>2&&now-drag.samples[0].t>90) drag.samples.shift();
-    drag.dy=ev.clientY-drag.startY;
-    drag.ty=Math.max(0,drag.baseY+drag.dy);
-    if(drag.ty>0||drag.moved){
-      drag.moved=true;
-      drag.modal.classList.add('is-dragging');
-      drag.modal.style.transform='translateY('+drag.ty+'px)';
-      var alpha=Math.max(.08,Math.min(.45,.45*(1-drag.ty/520)));
-      drag.overlay.style.backgroundColor='rgba(26,26,26,'+alpha+')';
+    var d=drag, now=ev.timeStamp||Date.now();
+    d.lastX=ev.clientX; d.lastY=ev.clientY;
+    d.samples.push({y:ev.clientY,t:now});
+    while(d.samples.length>2&&now-d.samples[0].t>100) d.samples.shift();
+    if(!d.engaged){
+      var dx=ev.clientX-d.startX, dy0=ev.clientY-d.startY;
+      d.dy=dy0;
+      /* Gesto de scroll (sube, es lateral o el cuerpo no está
+         arriba): se abandona y el contenido se mueve normal */
+      if(dy0<-8||Math.abs(dx)>Math.abs(dy0)+6||(d.bodyEl&&d.bodyEl.scrollTop>0)){
+        endTracking(); return;
+      }
+      if(dy0>6) engage(d);
+      else return;
     }
-  },{passive:true});
+    d.dy=ev.clientY-d.startY;
+    var ty=d.baseY+d.dy;
+    d.ty=ty<0?ty*0.25:ty; /* leve resistencia hacia arriba */
+    d.modal.style.transform='translateY('+d.ty+'px)';
+    var alpha=Math.max(.08,Math.min(.45,.45*(1-Math.max(0,d.ty)/520)));
+    d.overlay.style.backgroundColor='rgba(26,26,26,'+alpha+')';
+    if(ev.cancelable) ev.preventDefault();
+  },{passive:false});
   function endDrag(ev,cancelled){
     if(!drag||ev.pointerId!==drag.id) return;
     var d=drag; drag=null;
+    document.removeEventListener('touchmove',onTouchMove);
+    if(!d.engaged) return;
     /* Velocidad del último tramo; si el dedo se paró antes de
        soltar, no hay impulso aunque el arrastre fuera rápido */
-    var now=Date.now(), vy=0, s=d.samples;
-    while(s.length>1&&now-s[0].t>90) s.shift();
-    if(s.length>1&&now-s[0].t<=120){
-      var dt=ev.timeStamp&&s[0].t?now-s[0].t:0;
-      if(dt>0) vy=(ev.clientY-s[0].y)/dt;
+    var now=ev.timeStamp||Date.now(), vy=0, s=d.samples;
+    while(s.length>1&&now-s[0].t>100) s.shift();
+    if(s.length>1&&now>s[0].t) vy=(ev.clientY-s[0].y)/(now-s[0].t);
+    if(!cancelled){
+      d.dy=ev.clientY-d.startY;
+      var ty=d.baseY+d.dy;
+      d.ty=ty<0?ty*0.25:ty;
     }
-    d.dy=ev.clientY-d.startY;
-    d.ty=Math.max(0,d.baseY+d.dy);
-    if(!cancelled&&(d.dy>96||(d.dy>36&&vy>0.5))){
+    if(Math.abs(d.dy)>8) suppressNextClick();
+    /* Umbral bajo o impulso claro. Si el navegador canceló el
+       gesto ya pasado el umbral, también cierra: la intención
+       era esa y la hoja ya estaba abajo. */
+    if(d.ty>70||(!cancelled&&d.ty>26&&vy>0.45)){
       d.modal.style.transition='none';
-      d.modal.style.transform='translateY('+d.ty+'px)';
+      d.modal.style.transform='translateY('+Math.max(0,d.ty)+'px)';
       closeModal();
       return;
     }
-    if(d.moved||d.ty>0){
-      /* No llegó al umbral: la hoja vuelve a su sitio con un
-         leve rebote contenido y el fondo recupera su alfa */
-      d.modal.style.transition='transform .38s cubic-bezier(.22,1.25,.36,1)';
-      d.modal.style.transform='';
-      d.overlay.style.transition='background-color .38s ease';
-      d.overlay.style.backgroundColor='';
-      d.modal._snapTimer=window.setTimeout(function(){
-        d.modal.classList.remove('is-dragging');
-        d.modal.style.transition='';
-        d.overlay.style.transition='';
-      },400);
-    }
+    /* No llegó: la hoja vuelve a su sitio con un leve rebote
+       contenido y el fondo recupera su alfa */
+    var reduced=!!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    d.modal.style.transition=reduced?'none':'transform .38s cubic-bezier(.22,1.18,.36,1)';
+    d.modal.style.transform='translateY(0px)';
+    d.overlay.style.transition=reduced?'none':'background-color .38s ease';
+    d.overlay.style.backgroundColor='';
+    d.modal._snapTimer=window.setTimeout(function(){
+      d.modal.classList.remove('is-dragging');
+      d.modal.style.transition=''; d.modal.style.transform='';
+      d.overlay.style.transition='';
+    },reduced?0:400);
   }
   document.addEventListener('pointerup',function(ev){ endDrag(ev,false); });
   document.addEventListener('pointercancel',function(ev){ endDrag(ev,true); });
